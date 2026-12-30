@@ -165,7 +165,7 @@ impl<const N: usize> AutoTuner<N> {
             self.held = 0;
         } else {
             if self.held == SETTLED {
-                self.survey.observe(hz);
+                self.survey.observe(hz, observation.primary);
             } else if self.held > SETTLED && self.held <= SETTLED + 10 {
                 self.survey.refine(hz, self.held - SETTLED);
             }

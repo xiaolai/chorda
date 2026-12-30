@@ -4,6 +4,8 @@
 struct Pluck {
     tick: u64,
     hz: f64,
+    // Keep the unconditioned peak when continuity preferred a harmonic.
+    alternative: Option<f64>,
 }
 
 pub(super) struct Survey<const N: usize> {
@@ -36,7 +38,10 @@ impl<const N: usize> Survey<N> {
         }
         if let (Some(i), Some(k)) = (manual, self.confirmed) {
             for entry in self.votes.iter_mut().chain(&mut self.readings) {
-                if entry.is_some_and(|p| owner(&self.base, k, p.hz) == Some(i)) {
+                if entry.is_some_and(|p| {
+                    p.assign(&self.base, k.into(), 55.)
+                        .is_some_and(|(j, _)| j == i)
+                }) {
                     *entry = None;
                 }
             }
@@ -48,10 +53,11 @@ impl<const N: usize> Survey<N> {
         Some(1200. * (p.hz / (self.base[i] * 2.0_f64.powf(k as f64 / 12.))).log2())
     }
 
-    pub fn observe(&mut self, hz: f64) {
+    pub fn observe(&mut self, hz: f64, primary: f64) {
         let sample = Pluck {
             tick: self.tick,
             hz,
+            alternative: (hz != primary).then_some(primary),
         };
         let start = self
             .votes
@@ -99,14 +105,14 @@ impl<const N: usize> Survey<N> {
             self.confirmed = Some(k);
             self.disputed = None;
             for &p in self.votes.iter().flatten() {
-                if let Some(i) = owner(&self.base, k, p.hz) {
-                    self.readings[i] = Some(p);
+                if let Some((i, reading)) = p.assign(&self.base, k.into(), 55.) {
+                    self.readings[i] = Some(reading);
                 }
             }
             if played >= distinct {
                 self.votes.fill(None);
                 // A foreign last attack can be the start of a move.
-                if owner(&self.base, k, sample.hz).is_none() {
+                if sample.assign(&self.base, k.into(), 55.).is_none() {
                     self.votes[N - 1] = Some(sample);
                 }
             }
@@ -117,8 +123,8 @@ impl<const N: usize> Survey<N> {
                     *cell = None;
                 }
             }
-            if let Some(i) = owner(&self.base, k, sample.hz) {
-                self.readings[i] = Some(sample);
+            if let Some((i, reading)) = sample.assign(&self.base, k.into(), 55.) {
+                self.readings[i] = Some(reading);
                 if self.disputed == Some(sample.tick) {
                     self.disputed = None;
                 }
@@ -132,14 +138,11 @@ impl<const N: usize> Survey<N> {
         // Negative shifts compete but cannot be applied as a capo.
         let mut votes = [0_u16; 25];
         for p in self.votes.iter().flatten() {
-            for (i, &open) in self.base.iter().enumerate() {
-                if self.base[..i].contains(&open) {
-                    continue;
-                }
-                let offset = (p.hz / open).log2() * 12.0;
-                let k = offset.round();
-                if k.abs() <= 12.0 && (offset - k).abs() <= 0.45 {
-                    votes[(k + 12.0) as usize] |= 1 << i;
+            // Score each shift separately. Even an ambiguous spectrum can
+            // contribute at most one string to a given hypothesis.
+            for (index, mask) in votes.iter_mut().enumerate() {
+                if let Some((i, _)) = p.assign(&self.base, index as i16 - 12, 45.) {
+                    *mask |= 1 << i;
                 }
             }
         }
@@ -154,21 +157,29 @@ impl<const N: usize> Survey<N> {
 
 // Wider than the voting tolerance. Only one physical target may own a pluck.
 // Exact unisons use the first index; equidistant distinct targets abstain.
-fn owner(base: &[f64], k: u8, hz: f64) -> Option<usize> {
-    let unshifted = hz / 2.0_f64.powf(k as f64 / 12.);
-    let mut best = f64::INFINITY;
-    let mut slot = None;
-    for (i, &open) in base.iter().enumerate() {
-        let cents = (unshifted / open).log2().abs() * 1200.;
-        if cents > 55. || base[..i].contains(&open) {
-            continue;
-        }
-        if (cents - best).abs() < 1e-9 {
-            slot = None;
-        } else if cents < best {
-            best = cents;
-            slot = Some(i);
-        }
+impl Pluck {
+    fn assign(self, base: &[f64], k: i16, tolerance: f64) -> Option<(usize, Self)> {
+        let scale = 2.0_f64.powf(k as f64 / 12.);
+        [Some(self.hz), self.alternative]
+            .into_iter()
+            .flatten()
+            .find_map(|hz| {
+                let unshifted = hz / scale;
+                let mut best = f64::INFINITY;
+                let mut slot = None;
+                for (i, &open) in base.iter().enumerate() {
+                    let cents = (unshifted / open).log2().abs() * 1200.;
+                    if cents > tolerance || base[..i].contains(&open) {
+                        continue;
+                    }
+                    if (cents - best).abs() < 1e-9 {
+                        slot = None;
+                    } else if cents < best {
+                        best = cents;
+                        slot = Some(i);
+                    }
+                }
+                slot.map(|i| (i, Pluck { hz, ..self }))
+            })
     }
-    slot
 }
