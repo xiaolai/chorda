@@ -1,5 +1,8 @@
 use crate::{pitch::fundamental, Decision, Hop, Tracker};
 
+mod survey;
+use survey::Survey;
+
 /// Open MIDI notes in physical order, from the last string to string 1.
 pub mod tuning {
     pub const GUITAR: [u8; 6] = [40, 45, 50, 55, 59, 64];
@@ -25,14 +28,11 @@ pub mod tuning {
 /// Play open strings separately; a uniform transposition is interpreted as a capo.
 pub struct AutoTuner<const N: usize> {
     tracker: Tracker,
-    base: [f64; N],
-    confirmed: Option<u8>,
-    moving: bool,
+    survey: Survey<N>,
     pitch: Option<f64>,
+    tracked: Option<f64>,
     held: u8,
     attack: u8,
-    fresh: usize,
-    recent: [(f64, u16); N],
 }
 
 impl<const N: usize> AutoTuner<N> {
@@ -40,25 +40,22 @@ impl<const N: usize> AutoTuner<N> {
         assert!((1..=12).contains(&N));
         Self {
             tracker: Tracker::new(noise_floor_rms),
-            base: [0.0; N],
-            confirmed: None,
-            moving: false,
+            survey: Survey::new(),
             pitch: None,
+            tracked: None,
             held: 0,
             attack: 0,
-            fresh: 0,
-            recent: [(0.0, 0); N],
         }
     }
 
     /// Applied offset, not a claim about the physical presence of a clamp.
     pub fn capo(&self) -> u8 {
-        self.confirmed.unwrap_or(0)
+        self.survey.confirmed.unwrap_or(0)
     }
 
     /// Unknown during acquisition and while a possible move is unresolved.
     pub fn detected_capo(&self) -> Option<u8> {
-        self.confirmed.filter(|_| !self.moving)
+        self.survey.confirmed.filter(|_| !self.survey.moving)
     }
 
     // The shift vote is stricter (45 cents). A near-half-step outlier can
@@ -71,17 +68,7 @@ impl<const N: usize> AutoTuner<N> {
     /// Latest settled offset for this physical string, including plucks heard
     /// before confirmation. An unplayed string is not a zero-cent observation.
     pub fn string_cents(&self, index: usize) -> Option<f64> {
-        let k = self.detected_capo()?;
-        let open = *self.base.get(index)?;
-        if self.base[..index].contains(&open) {
-            return None; // Identical unisons cannot be distinguished in auto.
-        }
-        let target = open * 2.0_f64.powf(k as f64 / 12.0);
-        self.recent
-            .iter()
-            .rev()
-            .filter(|(_, ttl)| *ttl > 0)
-            .find_map(|&(hz, _)| Self::offset(hz, target))
+        self.survey.cents(index, self.detected_capo()?)
     }
 
     /// Independent current estimate, even when not near any open string.
@@ -90,27 +77,15 @@ impl<const N: usize> AutoTuner<N> {
     }
 
     pub fn process(&mut self, mut hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
-        if self.base != hop.targets_hz {
+        if self.survey.base != hop.targets_hz {
             *self = Self::new(self.tracker.noise_floor_rms);
-            self.base = hop.targets_hz;
+            self.survey.base = hop.targets_hz;
         }
-        // Manual adjustment invalidates that string's last AUTO reading,
-        // even if the player has not plucked it yet.
-        let selected = hop
-            .manual
-            .and_then(|i| self.base.get(i))
-            .zip(self.detected_capo())
-            .map(|(open, k)| open * 2.0_f64.powf(k as f64 / 12.0));
-        for (p, ttl) in &mut self.recent {
-            *ttl = if selected.is_some_and(|target| Self::offset(*p, target).is_some()) {
-                0
-            } else {
-                ttl.saturating_sub(1)
-            };
-        }
+        self.survey.tick(hop.manual);
+        self.pitch = None;
         let pitch = fundamental(hop.power, hop.bin_hz);
-        let sustaining = self.pitch.is_some();
-        let old = self.pitch.take();
+        let sustaining = self.tracked.is_some();
+        let old = self.tracked.take();
         let hz = match self.tracker.gate(&hop, pitch, sustaining) {
             Ok(hz) => hz,
             Err(rejected) => return rejected,
@@ -119,6 +94,7 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.release();
             return Decision::Muted;
         }
+        self.pitch = Some(hz);
         // 180 ms of stable evidence, longer than the ~150 ms attack.
         const SETTLED: u8 = 10;
         // Measure once against the current fret. On a ringing guitar a pair of
@@ -126,7 +102,7 @@ impl<const N: usize> AutoTuner<N> {
         let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
         let fret = self.capo();
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
-        let note = if N == 6 && self.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
+        let note = if N == 6 && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
             let targets = std::array::from_fn(|i| hop.targets_hz[i] * scale);
             self.tracker
                 .measure(hop.power, hop.bin_hz, &targets, previous)
@@ -148,7 +124,7 @@ impl<const N: usize> AutoTuner<N> {
                 && self.held >= SETTLED
                 && old.is_some_and(|p| (p / previous - 1.0).abs() < 0.012);
             if (subharmonic || overtone)
-                && Self::offset(note.hz, self.base[note.index] * scale).is_some()
+                && Self::offset(note.hz, self.survey.base[note.index] * scale).is_some()
             {
                 note.hz
             } else {
@@ -156,7 +132,7 @@ impl<const N: usize> AutoTuner<N> {
             }
         });
         let continuing = old.is_some_and(|p| (hz / p - 1.0).abs() < 0.01);
-        self.pitch = Some(hz);
+        self.tracked = Some(hz);
         self.held = if continuing {
             self.held.saturating_add(1)
         } else {
@@ -166,15 +142,13 @@ impl<const N: usize> AutoTuner<N> {
             self.held = 0;
         } else {
             if self.held == SETTLED {
-                self.observe(hz);
+                self.survey.observe(hz);
             } else if self.held > SETTLED && self.held <= SETTLED + 10 {
-                // Average the next 200 ms, not the fading tail. The live
-                // needle continues to follow the pitch until release.
-                let (last, ttl) = &mut self.recent[N - 1];
-                if *ttl > 0 && (hz / *last - 1.0).abs() < 0.01 {
-                    *last += (hz - *last) / f64::from(self.held - SETTLED + 1);
-                }
+                self.survey.refine(hz, self.held - SETTLED);
             }
+        }
+        if self.capo() != fret {
+            self.tracker.release();
         }
         let applied = 2.0_f64.powf(self.capo() as f64 / 12.0);
         for t in &mut hop.targets_hz {
@@ -194,9 +168,9 @@ impl<const N: usize> AutoTuner<N> {
                 let dominant_high = note.hz > 2.5 * hz
                     && note.amplitude.powi(2)
                         >= hop.power[(2.0 * hz / hop.bin_hz).round() as usize];
-                if self.confirmed.is_none()
+                if self.survey.confirmed.is_none()
                     || hop.manual.is_some()
-                    || (!self.moving
+                    || (!self.survey.moving
                         && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
                         && Self::offset(note.hz, targets[slot]).is_some())
                 {
@@ -206,17 +180,12 @@ impl<const N: usize> AutoTuner<N> {
         }
         // A new pluck can lock before it has lasted long enough to vote.
         // Don't tell the player to retune against a possibly obsolete fret.
-        if hop.manual.is_none() && self.confirmed.is_some() {
+        if hop.manual.is_none() && self.survey.confirmed.is_some() {
             let foreign = !hop
                 .targets_hz
                 .iter()
                 .any(|&t| Self::offset(hz, t).is_some());
-            if self.held == SETTLED && foreign {
-                self.moving = true;
-                // The old majority may have consumed the first new pitch.
-                self.fresh = self.fresh.max(1);
-            }
-            if self.moving || foreign {
+            if self.survey.moving || foreign {
                 self.tracker.release();
                 return Decision::Identifying;
             }
@@ -246,84 +215,6 @@ impl<const N: usize> AutoTuner<N> {
             return Decision::Identifying;
         }
         self.tracker.confirm(&hop, nearest, hz)
-    }
-
-    // One vote per distinct sustained pitch, not per frame or repeated pluck.
-    fn observe(&mut self, hz: f64) {
-        let start = self
-            .recent
-            .iter()
-            .position(|&(old, ttl)| ttl > 0 && (hz / old).log2().abs() < 0.5 / 12.0)
-            .or_else(|| self.recent.iter().position(|&(_, ttl)| ttl == 0))
-            .unwrap_or(0);
-        // Only the suffix played since the last complete set can vote.
-        // Repeating a pitch within that suffix doesn't grow it.
-        if start < N - self.fresh {
-            self.fresh += 1;
-        }
-        self.recent[start..].rotate_left(1);
-        self.recent[N - 1] = (hz, 750); // 15 s at a 20 ms hop
-        let distinct = self
-            .base
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| !self.base[..*i].contains(t))
-            .count();
-        let required = distinct.saturating_sub(1).max(3);
-        let fresh = &self.recent[N - self.fresh..];
-        let played = fresh.iter().filter(|x| x.1 > 0).count();
-        if played < required {
-            return;
-        }
-        // Absolute octaves matter. Include down-tunings as competing explanations,
-        // but never apply a negative capo. Unisons cannot add votes.
-        let mut votes = [0_u16; 25];
-        for &(p, ttl) in fresh {
-            if ttl == 0 {
-                continue;
-            }
-            for (i, &open) in self.base.iter().enumerate() {
-                if self.base[..i].contains(&open) {
-                    continue;
-                }
-                let offset = (p / open).log2() * 12.0;
-                let k = offset.round();
-                if k.abs() <= 12.0 && (offset - k).abs() <= 0.45 {
-                    votes[(k + 12.0) as usize] |= 1 << i;
-                }
-            }
-        }
-        let scores = votes.map(u16::count_ones);
-        let best = *scores.iter().max().unwrap();
-        if best < required as u32 {
-            return;
-        }
-        let mut winners = scores.iter().enumerate().filter(|(_, n)| **n == best);
-        let (index, _) = winners.next().unwrap();
-        if index >= 12 && winners.next().is_none() {
-            let k = (index - 12) as u8;
-            if k != self.capo() {
-                self.tracker.release();
-                self.recent[..N - self.fresh].fill((0.0, 0));
-            }
-            if played >= distinct {
-                self.fresh = 0;
-                // An older body resonance must not displace a valid string.
-                // Keep the newest pitch: it may start the next capo move.
-                let scale = 2.0_f64.powf(k as f64 / 12.0);
-                for (p, ttl) in &mut self.recent[..N - 1] {
-                    if !self
-                        .base
-                        .iter()
-                        .any(|&t| Self::offset(*p, t * scale).is_some())
-                    {
-                        *ttl = 0;
-                    }
-                }
-            }
-            self.confirmed = Some(k);
-            self.moving = false;
-        }
     }
 }
 
