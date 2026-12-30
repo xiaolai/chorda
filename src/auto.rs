@@ -483,6 +483,9 @@ mod tests {
         }
         assert_eq!(tuner.detected_capo(), Some(0));
         assert!(tuner.string_cents(3).unwrap().abs() < 0.1);
+        // The ambiguous spectrum has a 98 Hz winner without any tuning prior.
+        // Resolving it as G3 must not change the independent observation.
+        assert_eq!(tuner.pitch_hz(), fundamental(&power, 196.0 / 40.0));
     }
 
     #[test]
@@ -638,6 +641,22 @@ mod tests {
         let result = pluck(&mut tuner, tuning::GUITAR, 52, None, false);
         assert!(matches!(result, Decision::Locked { index: 2, .. }));
         assert!((tuner.pitch_hz().unwrap() - 164.81).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_single_pluck_cannot_fill_both_adjacent_targets() {
+        let base = [40, 45, 46, 55, 59, 64];
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in [40, 45, 55, 59, 64] {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        let low = tuning::frequencies(base, 440.)[1];
+        let hz = low * 2.0_f64.powf(49. / 1200.);
+        feed(&mut tuner, base, [hz; 12], None, false);
+        assert!((tuner.string_cents(1).unwrap() - 49.).abs() < 0.1);
+        assert_eq!(tuner.string_cents(2), None);
+        feed(&mut tuner, base, [0.], Some(2), false);
+        assert!(tuner.string_cents(1).is_some());
     }
 
     #[test]
