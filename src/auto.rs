@@ -166,10 +166,15 @@ impl<const N: usize> AutoTuner<N> {
                         .manual
                         .filter(|&i| targets.get(i) == Some(&targets[note.index]))
                         .unwrap_or(note.index);
+                    // A high pluck can outrank a body resonance, but not
+                    // a low string with a stronger second partial.
+                    let dominant_high = note.hz > 2.5 * hz
+                        && note.amplitude.powi(2)
+                            >= hop.power[(2.0 * hz / hop.bin_hz).round() as usize];
                     if self.confirmed.is_none()
                         || hop.manual.is_some()
                         || (!self.moving
-                            && (note.hz > 2.5 * hz || (note.hz / hz - 1.0).abs() < 0.012)
+                            && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
                             && Self::offset(note.hz, targets[slot]).is_some())
                     {
                         return self.tracker.confirm(&hop, slot, note.hz);
@@ -184,8 +189,10 @@ impl<const N: usize> AutoTuner<N> {
                 .targets_hz
                 .iter()
                 .any(|&t| Self::offset(hz, t).is_some());
-            if self.held == SETTLED {
-                self.moving |= foreign;
+            if self.held == SETTLED && foreign {
+                self.moving = true;
+                // The old majority may have consumed the first new pitch.
+                self.fresh = self.fresh.max(1);
             }
             if self.moving || foreign {
                 self.tracker.release();
@@ -242,7 +249,8 @@ impl<const N: usize> AutoTuner<N> {
             .count();
         let required = distinct.saturating_sub(1).max(3);
         let fresh = &self.recent[N - self.fresh..];
-        if fresh.iter().filter(|x| x.1 > 0).count() < required {
+        let played = fresh.iter().filter(|x| x.1 > 0).count();
+        if played < required {
             return;
         }
         // Absolute octaves matter. Include down-tunings as competing explanations,
@@ -276,7 +284,7 @@ impl<const N: usize> AutoTuner<N> {
                 self.tracker.release();
                 self.recent[..N - self.fresh].fill((0.0, 0));
             }
-            if best == distinct as u32 {
+            if played >= distinct {
                 self.fresh = 0;
             }
             self.confirmed = Some(k);
@@ -417,6 +425,33 @@ mod tests {
     }
 
     #[test]
+    fn low_e_after_capo_removal_cannot_lock_its_third_partial_as_flat() {
+        let mut tuner = AutoTuner::new(0.0012);
+        let base = tuning::GUITAR;
+        for note in base {
+            pluck(&mut tuner, base, note + 5, None, false);
+        }
+        // A sharp low E with a dominant second partial and a third near C4.
+        let mut power = [0.0; 513];
+        power[14] = 0.0007;
+        power[28] = 0.0049;
+        power[42] = 0.001;
+        for _ in 0..12 {
+            let hop = Hop {
+                power: &power,
+                bin_hz: 84.6 / 14.0,
+                rms: 0.06,
+                targets_hz: tuning::frequencies(base, 440.0),
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            };
+            assert_eq!(tuner.process(hop, |_| false), Decision::Identifying);
+        }
+        assert_eq!(tuner.detected_capo(), None);
+    }
+
+    #[test]
     fn overlapping_bass_pitches_do_not_invent_an_intermediate_fret() {
         let mut tuner = AutoTuner::new(0.0012);
         let base = tuning::BASS;
@@ -442,19 +477,23 @@ mod tests {
         let mut tuner = AutoTuner::new(0.0012);
         let base = tuning::GUITAR;
         for note in base {
-            pluck(&mut tuner, base, note + 2, None, false);
+            pluck(&mut tuner, base, note + 5, None, false);
         }
-        let sharp = tuning::frequencies([42], 440.0)[0] * 2.0_f64.powf(65.0 / 1200.0);
+        let sharp = |midi| tuning::frequencies([midi], 440.0)[0] * 2.0_f64.powf(65.0 / 1200.0);
         assert_eq!(
-            feed(&mut tuner, base, [sharp; 20], None, false),
+            feed(&mut tuner, base, [sharp(45); 20], None, false),
             Decision::Identifying
         );
         assert_eq!(tuner.detected_capo(), None);
         for &note in &base[1..] {
-            pluck(&mut tuner, base, note + 2, None, false);
+            pluck(&mut tuner, base, note + 5, None, false);
         }
-        assert_eq!(tuner.detected_capo(), Some(2));
+        assert_eq!(tuner.detected_capo(), Some(5));
         assert_eq!(tuner.string_cents(0), None);
+        // Same outlier again, followed by a pitch shared with the old fret.
+        feed(&mut tuner, base, [sharp(40); 12], None, false);
+        pluck(&mut tuner, base, 45, None, false);
+        assert_eq!(tuner.detected_capo(), None);
     }
 
     #[test]
