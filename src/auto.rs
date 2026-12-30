@@ -122,11 +122,12 @@ impl<const N: usize> AutoTuner<N> {
         if hop.manual.is_none() {
             if self.held == SETTLED {
                 self.observe(hz);
-            } else if self.held > SETTLED {
-                // Let the attack settle without casting another vote.
+            } else if self.held > SETTLED && self.held <= SETTLED + 10 {
+                // Average the next 200 ms, not the fading tail. The live
+                // needle continues to follow the pitch until release.
                 let (last, ttl) = &mut self.recent[N - 1];
                 if *ttl > 0 && (hz / *last - 1.0).abs() < 0.01 {
-                    *last += 0.18 * (hz - *last);
+                    *last += (hz - *last) / f64::from(self.held - SETTLED + 1);
                 }
             }
         }
@@ -345,6 +346,7 @@ mod tests {
         let hz = tuning::frequencies(base.map(|m| m + 2), 440.0);
         let mut first = [hz[0] * 2.0_f64.powf(-5.0 / 1200.0); 32];
         first[..6].fill(hz[0] * 2.0_f64.powf(7.0 / 1200.0));
+        first[24..].fill(hz[0]); // Drift during decay must not erase the settled reading.
         feed(&mut tuner, base, first, None, false);
         for &note in &base[1..5] {
             pluck(&mut tuner, base, note + 2, None, false);
