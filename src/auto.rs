@@ -535,6 +535,43 @@ mod tests {
     }
 
     #[test]
+    fn a_new_low_e_can_share_its_fourth_partial_with_the_ringing_high_e() {
+        let base = tuning::GUITAR;
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        let targets = tuning::frequencies(base, 440.);
+        let mut power = [0.; 513];
+        power[56] = 1.;
+        let mut decision = Decision::Silent;
+        for frame in 0..22 {
+            if frame == 6 {
+                // The high E sustains while three lower partials enter together.
+                power[14] = 0.09;
+                power[28] = 0.0625;
+                power[42] = 0.01;
+            }
+            decision = tuner.process(
+                Hop {
+                    power: &power,
+                    bin_hz: targets[0] / 14.,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 4.,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        assert!(
+            matches!(decision, Decision::Locked { index: 0, .. }),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
     fn a_single_pluck_cannot_fill_both_adjacent_targets() {
         let base = [40, 45, 46, 55, 59, 64];
         let mut tuner = AutoTuner::new(0.0012);
