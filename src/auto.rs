@@ -1,4 +1,4 @@
-use crate::{pitch::candidates, Decision, Hop, Tracker};
+use crate::{pitch::spectrum, Decision, Hop, Tracker};
 
 mod survey;
 use survey::Survey;
@@ -83,15 +83,14 @@ impl<const N: usize> AutoTuner<N> {
         }
         self.survey.tick(hop.manual);
         self.pitch = None;
-        let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
-        let pitch = candidates(hop.power, hop.bin_hz, previous);
+        let pitch = spectrum(hop.power, hop.bin_hz);
         let sustaining = self.tracked.is_some();
         let old = self.tracked.take();
-        let spectrum = match self.tracker.gate(&hop, pitch, sustaining) {
+        let observation = match self.tracker.gate(&hop, pitch, sustaining) {
             Ok(hz) => hz,
             Err(rejected) => return rejected,
         };
-        let hz = spectrum.primary;
+        let hz = observation.primary;
         if is_bleed(hz) {
             self.tracker.release();
             return Decision::Muted;
@@ -101,6 +100,7 @@ impl<const N: usize> AutoTuner<N> {
         const SETTLED: u8 = 10;
         // Measure once against the current fret. On a ringing guitar a pair of
         // strings can resemble partials of a nonexistent lower fundamental.
+        let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
         let fret = self.capo();
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
         let note = if N == 6 && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
@@ -110,30 +110,29 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             None
         };
-        // Resolve only harmonically related explanations. A target-conditioned
-        // lock can support continuity, never supply a missing spectral candidate.
-        let note = note.filter(|n| !spectrum.explains_upper(n.hz));
-        let hz = spectrum
-            .continuation
-            .filter(|&prior| {
-                if self.held == 0
-                    || !note
-                        .as_ref()
-                        .is_some_and(|n| (n.hz - prior).abs() < 0.012 * prior)
-                {
-                    return false;
-                }
-                let r = prior / hz;
-                let bin = |p: f64| hop.power[(p / hop.bin_hz).round() as usize];
-                let subharmonic = r > 1.9
-                    && (r / r.round() - 1.0).abs() < 0.018
-                    && (r > 2.5 || bin(prior) > bin(hz));
-                let overtone = (2.0 * r - 1.0).abs() < 0.012
-                    && self.held >= SETTLED
-                    && old.is_some_and(|p| (p / previous - 1.0).abs() < 0.012);
-                subharmonic || overtone
-            })
-            .unwrap_or(hz);
+        let note = note.filter(|n| !observation.explains_upper(n.hz));
+        // Only resolve harmonic ambiguity if the current spectrum still
+        // supports the same lock. Never prime a new attack from the last note.
+        let hz = note.as_ref().map_or(hz, |note| {
+            if (note.hz - previous).abs() >= 0.012 * previous || self.held == 0 {
+                return hz;
+            }
+            let r = note.hz / hz;
+            let bin = |p: f64| hop.power[(p / hop.bin_hz).round() as usize];
+            let subharmonic = r > 1.9
+                && (r / r.round() - 1.0).abs() < 0.018
+                && (r > 2.5 || bin(note.hz) > bin(hz));
+            let overtone = (2.0 * r - 1.0).abs() < 0.012
+                && self.held >= SETTLED
+                && old.is_some_and(|p| (p / previous - 1.0).abs() < 0.012);
+            if (subharmonic || overtone)
+                && Self::offset(note.hz, self.survey.base[note.index] * scale).is_some()
+            {
+                note.hz
+            } else {
+                hz
+            }
+        });
         let continuing = old.is_some_and(|p| (hz / p - 1.0).abs() < 0.01);
         self.tracked = Some(hz);
         self.held = if continuing {

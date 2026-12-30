@@ -1,25 +1,23 @@
 //! Target-free pitch evidence from a single Hann-windowed spectrum.
-pub(crate) struct Candidates {
+pub(crate) struct Spectrum {
     pub primary: f64,
-    pub continuation: Option<f64>,
     partials: u16,
 }
 
-impl Candidates {
-    // A shared upper partial alone cannot overrule two independently
-    // resolved lower peaks belonging to a new harmonic series.
+impl Spectrum {
+    // If the upper peak is shared, compare evidence *below* it. A genuine
+    // lower series has a root and at least one other independent partial.
     pub fn explains_upper(&self, upper: f64) -> bool {
         let ratio = upper / self.primary;
         let order = ratio.round();
-        order >= 3.
+        (3.0..=10.0).contains(&order)
             && (ratio / order - 1.).abs() < 0.018
-            && (self.partials & ((1 << ((order as u32 - 1).min(10))) - 1)).count_ones() >= 2
+            && self.partials & 1 != 0
+            && (self.partials & ((1 << (order as u32 - 1)) - 1)).count_ones() >= 2
     }
 }
 
-// Preserve the best acoustic explanation and the best spectrally supported
-// continuation separately. The prior cannot alter the primary score or Hz.
-pub(crate) fn candidates(power: &[f64; 513], bin_hz: f64, previous: f64) -> Option<Candidates> {
+pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64) -> Option<Spectrum> {
     let band = &power[3..];
     let strongest = band.iter().copied().fold(0.0, f64::max);
     if strongest <= 0.045 * band.iter().sum::<f64>() {
@@ -54,8 +52,6 @@ pub(crate) fn candidates(power: &[f64; 513], bin_hz: f64, previous: f64) -> Opti
     // high orders: a sub-octave also explains every peak at twice the order.
     let mut best = 0.0;
     let mut answer = None;
-    let mut previous_score = 0.;
-    let mut continuation = None;
     for &(peak, _) in peaks {
         for order in 1..=6 {
             let seed = peak / order as f64;
@@ -81,29 +77,23 @@ pub(crate) fn candidates(power: &[f64; 513], bin_hz: f64, previous: f64) -> Opti
                 weight += w;
                 sum += w * hz / h;
             }
-            let frequency = sum / weight;
-            if (frequency - previous).abs() < 0.012 * previous && score > previous_score {
-                previous_score = score;
-                continuation = Some(frequency);
-            }
             if score > best {
                 best = score;
-                answer = Some((frequency, partials));
+                answer = Some(Spectrum {
+                    primary: sum / weight,
+                    partials,
+                });
             }
         }
     }
-    answer.map(|(primary, partials)| Candidates {
-        primary,
-        continuation,
-        partials,
-    })
+    answer
 }
 
 #[test]
 fn recovers_missing_low_fundamental() {
     let mut power = [0.0; 513];
-    assert!(candidates(&power, 6., 0.).is_none());
+    assert!(spectrum(&power, 6.).is_none());
     power[10] = 1.0;
     power[15] = 0.25;
-    assert!((candidates(&power, 6., 0.).unwrap().primary - 30.0).abs() < 0.01);
+    assert!((spectrum(&power, 6.,).unwrap().primary - 30.0).abs() < 0.01);
 }
