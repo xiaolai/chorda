@@ -130,8 +130,8 @@ impl<const N: usize> AutoTuner<N> {
             1
         };
         // A pluck's attack can suggest a subharmonic for ~150 ms. Require
-        // 200 ms between the first and final stable hop before casting a vote.
-        const SETTLED: u8 = 11;
+        // 180 ms between the first and final stable hop before casting a vote.
+        const SETTLED: u8 = 10;
         if hop.manual.is_some() {
             self.held = 0;
         } else {
@@ -286,6 +286,18 @@ impl<const N: usize> AutoTuner<N> {
             }
             if played >= distinct {
                 self.fresh = 0;
+                // An older body resonance must not displace a valid string.
+                // Keep the newest pitch: it may start the next capo move.
+                let scale = 2.0_f64.powf(k as f64 / 12.0);
+                for (p, ttl) in &mut self.recent[..N - 1] {
+                    if !self
+                        .base
+                        .iter()
+                        .any(|&t| Self::offset(*p, t * scale).is_some())
+                    {
+                        *ttl = 0;
+                    }
+                }
             }
             self.confirmed = Some(k);
             self.moving = false;
@@ -425,6 +437,19 @@ mod tests {
     }
 
     #[test]
+    fn body_resonance_does_not_displace_the_first_string_on_the_last_pluck() {
+        let mut tuner = AutoTuner::new(0.0012);
+        // The nylon B at +12 briefly exposes a low G before settling.
+        for note in [52, 57, 62, 67, 43, 71, 76] {
+            pluck(&mut tuner, tuning::GUITAR, note, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(12));
+        for i in 0..6 {
+            assert!(tuner.string_cents(i).unwrap().abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn low_e_after_capo_removal_cannot_lock_its_third_partial_as_flat() {
         let mut tuner = AutoTuner::new(0.0012);
         let base = tuning::GUITAR;
@@ -544,8 +569,8 @@ mod tests {
             pluck(&mut tuner, base, note, None, false);
         }
         let hz = tuning::frequencies([66], 440.0)[0];
-        feed(&mut tuner, base, [hz; 10], Some(2), false);
-        feed(&mut tuner, base, [hz; 10], None, false);
+        feed(&mut tuner, base, [hz; 9], Some(2), false);
+        feed(&mut tuner, base, [hz; 9], None, false);
         assert_eq!(tuner.detected_capo(), None);
         feed(&mut tuner, base, [hz], None, false);
         assert_eq!(tuner.detected_capo(), Some(2));
