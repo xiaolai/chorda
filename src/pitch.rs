@@ -1,7 +1,7 @@
 //! Target-free pitch evidence from a single Hann-windowed spectrum.
 pub(crate) struct Spectrum {
     pub primary: f64,
-    partials: u16,
+    audible: u16,
 }
 
 impl Spectrum {
@@ -12,12 +12,12 @@ impl Spectrum {
         let order = ratio.round();
         (3.0..=10.0).contains(&order)
             && (ratio / order - 1.).abs() < 0.018
-            && self.partials & 1 != 0
-            && (self.partials & ((1 << (order as u32 - 1)) - 1)).count_ones() >= 2
+            && self.audible & 1 != 0
+            && (self.audible & ((1 << (order as u32 - 1)) - 1)).count_ones() >= 2
     }
 }
 
-pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64) -> Option<Spectrum> {
+pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Option<Spectrum> {
     let band = &power[3..];
     let strongest = band.iter().copied().fold(0.0, f64::max);
     if strongest <= 0.045 * band.iter().sum::<f64>() {
@@ -61,7 +61,7 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64) -> Option<Spectrum> {
             let mut score = 0.0;
             let mut sum = 0.0;
             let mut weight = 0.0;
-            let mut partials = 0_u16;
+            let mut audible = 0_u16;
             for &(hz, amp) in peaks {
                 let h = (hz / seed).round();
                 if !(1.0..=10.0).contains(&h)
@@ -69,7 +69,12 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64) -> Option<Spectrum> {
                 {
                     continue;
                 }
-                partials |= 1 << (h as u32 - 1);
+                // The power spectrum is peak-amplitude squared. Require new
+                // components to clear the input gate on their own, not on
+                // the RMS of a different string already ringing.
+                if amp >= f64::from(attack_rms) * std::f64::consts::SQRT_2 {
+                    audible |= 1 << (h as u32 - 1);
+                }
                 score += amp / (1.0 + 0.12 * h);
                 // The first few partials refine weak, poorly resolved bass
                 // fundamentals. Higher partials tend to stretch sharp.
@@ -81,7 +86,7 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64) -> Option<Spectrum> {
                 best = score;
                 answer = Some(Spectrum {
                     primary: sum / weight,
-                    partials,
+                    audible,
                 });
             }
         }
@@ -92,8 +97,8 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64) -> Option<Spectrum> {
 #[test]
 fn recovers_missing_low_fundamental() {
     let mut power = [0.0; 513];
-    assert!(spectrum(&power, 6.).is_none());
+    assert!(spectrum(&power, 6., 0.004).is_none());
     power[10] = 1.0;
     power[15] = 0.25;
-    assert!((spectrum(&power, 6.).unwrap().primary - 30.0).abs() < 0.01);
+    assert!((spectrum(&power, 6., 0.004).unwrap().primary - 30.0).abs() < 0.01);
 }

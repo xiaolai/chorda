@@ -88,7 +88,7 @@ impl<const N: usize> AutoTuner<N> {
         self.survey.tick(hop.manual);
         let last_primary = self.pitch.take();
         let ringing = self.ringing.take();
-        let pitch = spectrum(hop.power, hop.bin_hz);
+        let pitch = spectrum(hop.power, hop.bin_hz, hop.noise_gate_rms);
         let sustaining = self.tracked.is_some();
         let old = self.tracked.take();
         let observation = match self.tracker.gate(&hop, pitch, sustaining) {
