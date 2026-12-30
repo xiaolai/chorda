@@ -1,5 +1,25 @@
 //! Target-free pitch evidence from a single Hann-windowed spectrum.
-pub(crate) fn fundamental(power: &[f64; 513], bin_hz: f64) -> Option<f64> {
+pub(crate) struct Candidates {
+    pub primary: f64,
+    pub continuation: Option<f64>,
+    partials: u16,
+}
+
+impl Candidates {
+    // A shared upper partial alone cannot overrule two independently
+    // resolved lower peaks belonging to a new harmonic series.
+    pub fn explains_upper(&self, upper: f64) -> bool {
+        let ratio = upper / self.primary;
+        let order = ratio.round();
+        order >= 3.
+            && (ratio / order - 1.).abs() < 0.018
+            && (self.partials & ((1 << ((order as u32 - 1).min(10))) - 1)).count_ones() >= 2
+    }
+}
+
+// Preserve the best acoustic explanation and the best spectrally supported
+// continuation separately. The prior cannot alter the primary score or Hz.
+pub(crate) fn candidates(power: &[f64; 513], bin_hz: f64, previous: f64) -> Option<Candidates> {
     let band = &power[3..];
     let strongest = band.iter().copied().fold(0.0, f64::max);
     if strongest <= 0.045 * band.iter().sum::<f64>() {
@@ -34,6 +54,8 @@ pub(crate) fn fundamental(power: &[f64; 513], bin_hz: f64) -> Option<f64> {
     // high orders: a sub-octave also explains every peak at twice the order.
     let mut best = 0.0;
     let mut answer = None;
+    let mut previous_score = 0.;
+    let mut continuation = None;
     for &(peak, _) in peaks {
         for order in 1..=6 {
             let seed = peak / order as f64;
@@ -43,6 +65,7 @@ pub(crate) fn fundamental(power: &[f64; 513], bin_hz: f64) -> Option<f64> {
             let mut score = 0.0;
             let mut sum = 0.0;
             let mut weight = 0.0;
+            let mut partials = 0_u16;
             for &(hz, amp) in peaks {
                 let h = (hz / seed).round();
                 if !(1.0..=10.0).contains(&h)
@@ -50,6 +73,7 @@ pub(crate) fn fundamental(power: &[f64; 513], bin_hz: f64) -> Option<f64> {
                 {
                     continue;
                 }
+                partials |= 1 << (h as u32 - 1);
                 score += amp / (1.0 + 0.12 * h);
                 // The first few partials refine weak, poorly resolved bass
                 // fundamentals. Higher partials tend to stretch sharp.
@@ -57,20 +81,29 @@ pub(crate) fn fundamental(power: &[f64; 513], bin_hz: f64) -> Option<f64> {
                 weight += w;
                 sum += w * hz / h;
             }
+            let frequency = sum / weight;
+            if (frequency - previous).abs() < 0.012 * previous && score > previous_score {
+                previous_score = score;
+                continuation = Some(frequency);
+            }
             if score > best {
                 best = score;
-                answer = Some(sum / weight);
+                answer = Some((frequency, partials));
             }
         }
     }
-    answer
+    answer.map(|(primary, partials)| Candidates {
+        primary,
+        continuation,
+        partials,
+    })
 }
 
 #[test]
 fn recovers_missing_low_fundamental() {
     let mut power = [0.0; 513];
-    assert_eq!(fundamental(&power, 6.0), None);
+    assert!(candidates(&power, 6., 0.).is_none());
     power[10] = 1.0;
     power[15] = 0.25;
-    assert!((fundamental(&power, 6.0).unwrap() - 30.0).abs() < 0.01);
+    assert!((candidates(&power, 6., 0.).unwrap().primary - 30.0).abs() < 0.01);
 }
