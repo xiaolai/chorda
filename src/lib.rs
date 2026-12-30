@@ -1,16 +1,20 @@
-//! Six-string guitar tuning, independent of audio I/O, FFT backend and UI.
+//! Fretted string tuning, independent of audio I/O, FFT backend and UI.
 //! See the crate README for the analysis window and streaming contract.
 #![forbid(unsafe_code)]
+
+mod auto;
+mod pitch;
+pub use auto::{tuning, AutoTuner};
 
 const BINS: usize = 512;
 
 /// Input for one 20 ms hop. Targets are positive Hz, in the caller's string order.
-pub struct Hop<'a> {
+pub struct Hop<'a, const N: usize = 6> {
     /// Bins 0..=512 of a Hann power spectrum. One neighbour is needed for interpolation.
     pub power: &'a [f64; BINS + 1],
     pub bin_hz: f64,
     pub rms: f64,
-    pub targets_hz: [f64; 6],
+    pub targets_hz: [f64; N],
     pub manual: Option<usize>,
     pub tolerance_cents: f64,
     pub noise_gate_rms: f32,
@@ -77,26 +81,12 @@ impl Tracker {
         let previous_hz = self.locked.map_or(0.0, |(_, hz)| hz as f64);
         let measurement = self.measure(hop.power, hop.bin_hz, &hop.targets_hz, previous_hz);
         self.measurement = None;
-        if measurement.is_none() {
-            self.noise_floor_rms += 0.06 * (hop.rms as f32 - self.noise_floor_rms);
-        }
-        let gate = if hop.noise_gate_rms > 0.0041 {
-            hop.noise_gate_rms as f64
-        } else {
-            (self.noise_floor_rms as f64)
-                .clamp(0.0005, if self.locked.is_some() { 0.001 } else { 0.004 })
-        };
-        let pending = self.pending.take();
-        let Some(note) = measurement.filter(|_| hop.rms >= gate) else {
-            self.locked = None;
-            return if hop.rms < gate {
-                Decision::Silent
-            } else {
-                Decision::Noise
-            };
+        let note = match self.gate(&hop, measurement, false) {
+            Ok(note) => note,
+            Err(rejected) => return rejected,
         };
         if is_bleed(note.hz) {
-            self.locked = None;
+            self.release();
             return Decision::Muted;
         }
         self.measurement = Some(Measurement {
@@ -105,39 +95,74 @@ impl Tracker {
             harmonics: note.count,
             score: note.score as f32,
         });
-        let changed = self.locked.map(|(index, _)| index) != Some(note.index);
-        let acquire = changed || (note.hz / previous_hz - 1.0).abs() > 0.012;
+        self.confirm(&hop, note.index, note.hz)
+    }
+
+    fn gate<T, const N: usize>(
+        &mut self,
+        hop: &Hop<'_, N>,
+        measurement: Option<T>,
+        sustained: bool,
+    ) -> Result<T, Decision> {
+        if measurement.is_none() {
+            self.noise_floor_rms += 0.06 * (hop.rms as f32 - self.noise_floor_rms);
+        }
+        let gate = if hop.noise_gate_rms > 0.0041 {
+            hop.noise_gate_rms as f64
+        } else {
+            let open = (self.noise_floor_rms as f64)
+                .clamp(0.0005, if self.locked.is_some() { 0.001 } else { 0.004 });
+            // Let a pluck decay 12 dB below the adaptive opening level.
+            if sustained {
+                open * 0.25
+            } else {
+                open
+            }
+        };
+        measurement.filter(|_| hop.rms >= gate).ok_or_else(|| {
+            self.release();
+            if hop.rms < gate {
+                Decision::Silent
+            } else {
+                Decision::Noise
+            }
+        })
+    }
+
+    fn confirm<const N: usize>(&mut self, hop: &Hop<'_, N>, slot: usize, pitch: f64) -> Decision {
+        let pending = self.pending.take();
+        let previous_hz = self.locked.map_or(0.0, |(_, hz)| hz as f64);
+        let changed = self.locked.map(|(index, _)| index) != Some(slot);
+        let acquire = changed || (pitch / previous_hz - 1.0).abs() > 0.012;
         if acquire {
             let count = match pending {
-                Some((index, hz, count))
-                    if index == note.index && (note.hz / hz - 1.0).abs() < 0.012 =>
-                {
+                Some((index, hz, count)) if index == slot && (pitch / hz - 1.0).abs() < 0.012 => {
                     count + 1
                 }
                 _ => 1,
             };
-            self.pending = Some((note.index, note.hz, count.min(2)));
+            self.pending = Some((slot, pitch, count.min(2)));
             if count < 3 {
                 return Decision::Identifying;
             }
         }
         if let Some(target) = hop.manual {
-            if note.index != target {
+            if slot != target {
                 self.locked = None;
                 return Decision::WrongString { target };
             }
         }
         let hz = if acquire {
-            note.hz
+            pitch
         } else {
-            let alpha = if (note.hz / previous_hz - 1.0).abs() > 0.004 {
+            let alpha = if (pitch / previous_hz - 1.0).abs() > 0.004 {
                 0.55
             } else {
                 0.18
             };
-            previous_hz + alpha * (note.hz - previous_hz)
+            previous_hz + alpha * (pitch - previous_hz)
         };
-        let cents = 1200.0 * (hz / hop.targets_hz[note.index]).log2();
+        let cents = 1200.0 * (hz / hop.targets_hz[slot]).log2();
         let direction = if cents.abs() <= hop.tolerance_cents {
             3
         } else if cents < 0.0 {
@@ -146,9 +171,9 @@ impl Tracker {
             2
         };
         // Match the precision of the published frame on the next hop.
-        self.locked = Some((note.index, hz as f32));
+        self.locked = Some((slot, hz as f32));
         Decision::Locked {
-            index: note.index,
+            index: slot,
             hz,
             cents,
             direction,

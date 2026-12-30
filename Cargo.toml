@@ -3,5 +3,5 @@ name = "chorda"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Allocation-free six-string guitar pitch tracking from a power spectrum"
+description = "Allocation-free fretted string tuning and capo detection from a power spectrum"
 publish = false
