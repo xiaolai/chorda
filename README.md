@@ -1,9 +1,9 @@
 # Chorda
 
-Private, dependency-free Rust library for real-time six-string guitar tuning. The
+Dependency-free Rust library for real-time six-string guitar tuning. The
 tracker consumes power spectra, not raw samples. It has no Tonus, device, UI,
-FFT or playback dependency. Source: Tonus guitar tracker at 740b566, under the
-original MIT OR Apache-2.0 terms.
+FFT or playback dependency. Extracted from the Tonus guitar tracker
+under the MIT option of its original dual license. Chorda is [MIT licensed](LICENSE).
 
 For each stream create `Tracker::new(0.0012)`. Supply a `Hop` every 20 ms:
 the first 513 power bins from a 4096-sample Hann window zero-padded to 8192
