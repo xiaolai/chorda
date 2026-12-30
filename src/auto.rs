@@ -1,4 +1,7 @@
-use crate::{pitch::spectrum, Decision, Hop, Tracker};
+use crate::{
+    pitch::{spectrum, Spectrum},
+    Decision, Hop, Tracker,
+};
 
 mod survey;
 use survey::Survey;
@@ -29,7 +32,7 @@ pub mod tuning {
 pub struct AutoTuner<const N: usize> {
     tracker: Tracker,
     survey: Survey<N>,
-    pitch: Option<f64>,
+    pitch: Option<Spectrum>,
     tracked: Option<f64>,
     ringing: Option<f64>,
     held: u8,
@@ -77,7 +80,7 @@ impl<const N: usize> AutoTuner<N> {
 
     /// Independent current estimate, even when not near any open string.
     pub fn pitch_hz(&self) -> Option<f64> {
-        self.pitch
+        self.pitch.as_ref().map(|s| s.primary)
     }
 
     pub fn process(&mut self, mut hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
@@ -86,7 +89,7 @@ impl<const N: usize> AutoTuner<N> {
             self.survey.base = hop.targets_hz;
         }
         self.survey.tick(hop.manual);
-        let last_primary = self.pitch.take();
+        let last = self.pitch.take();
         let ringing = self.ringing.take();
         let pitch = spectrum(hop.power, hop.bin_hz, hop.noise_gate_rms);
         let sustaining = self.tracked.is_some();
@@ -100,7 +103,6 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.release();
             return Decision::Muted;
         }
-        self.pitch = Some(hz);
         // 180 ms of stable evidence, longer than the ~150 ms attack.
         const SETTLED: u8 = 10;
         // Measure once against the current fret. On a ringing guitar a pair of
@@ -119,19 +121,21 @@ impl<const N: usize> AutoTuner<N> {
         // string newly plucked over low residual energy. Only the former may
         // be explained away by the onset of a lower harmonic series.
         let sustained = |upper: f64| {
-            last_primary.is_some_and(|p| (p / upper - 1.).abs() < 0.012)
-                && (previous / upper - 1.).abs() < 0.012
+            last.as_ref().is_some_and(|p| {
+                (p.primary / upper - 1.).abs() < 0.012 && !p.supports_lower(hz, upper)
+            }) && (previous / upper - 1.).abs() < 0.012
         };
         let note = note.filter(|n| {
             let continuing = ringing.is_some_and(|p| (n.hz / p - 1.).abs() < 0.012)
                 && old.is_some_and(|p| (hz / p - 1.).abs() < 0.012);
-            if (sustained(n.hz) || continuing) && observation.explains_upper(n.hz) {
+            if (sustained(n.hz) || continuing) && observation.supports_lower(hz, n.hz) {
                 self.ringing = Some(n.hz);
                 false
             } else {
                 true
             }
         });
+
         // Only resolve harmonic ambiguity if the current spectrum still
         // supports the same lock. Never prime a new attack from the last note.
         let hz = note.as_ref().map_or(hz, |note| {
@@ -170,6 +174,7 @@ impl<const N: usize> AutoTuner<N> {
                 self.survey.refine(hz, self.held - SETTLED);
             }
         }
+        self.pitch = Some(observation);
         if self.capo() != fret {
             self.tracker.release();
         }
