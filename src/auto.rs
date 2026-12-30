@@ -94,6 +94,30 @@ impl<const N: usize> AutoTuner<N> {
         if hop.manual.is_none() && self.held == 6 {
             self.observe(hz);
         }
+        let scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
+        for t in &mut hop.targets_hz {
+            *t *= scale;
+        }
+        // The six-string tracker separates a fresh pluck from ringing strings.
+        // Its search starts at bin 9, so keep bass on the full-range estimator.
+        if N == 6 && self.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
+            let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
+            let targets = std::array::from_fn(|i| hop.targets_hz[i]);
+            if let Some(note) = self
+                .tracker
+                .measure(hop.power, hop.bin_hz, &targets, previous)
+            {
+                // Don't acquire a lower subharmonic just because it fits an
+                // open target. An existing lock can survive a stronger overtone.
+                if note.hz >= hz * (1.0 - 0.012) || (note.hz - previous).abs() < 0.012 * previous {
+                    let slot = hop
+                        .manual
+                        .filter(|&i| targets.get(i) == Some(&targets[note.index]))
+                        .unwrap_or(note.index);
+                    return self.tracker.confirm(&hop, slot, note.hz);
+                }
+            }
+        }
         // Ignore short attack resonances before the normal three-hop lock.
         self.attack = if sustaining {
             self.attack.saturating_sub(1)
@@ -105,11 +129,9 @@ impl<const N: usize> AutoTuner<N> {
             return Decision::Identifying;
         }
 
-        let scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
         let mut nearest = 0;
         let mut distance = f64::INFINITY;
-        for (i, target) in hop.targets_hz.iter_mut().enumerate() {
-            *target *= scale;
+        for (i, target) in hop.targets_hz.iter().enumerate() {
             let cents = (hz / *target).log2().abs() * 1200.0;
             if cents < distance || (cents == distance && hop.manual == Some(i)) {
                 nearest = i;
@@ -273,6 +295,14 @@ mod tests {
         );
         assert_eq!(tuner.pitch_hz(), None);
         assert_eq!(tuner.detected_capo(), None);
+    }
+
+    #[test]
+    fn a_higher_pluck_is_not_acquired_as_a_lower_open_string() {
+        let mut tuner = AutoTuner::new(0.0012);
+        let result = pluck(&mut tuner, tuning::GUITAR, 52, None, false);
+        assert!(matches!(result, Decision::Locked { index: 2, .. }));
+        assert!((tuner.pitch_hz().unwrap() - 164.81).abs() < 0.01);
     }
 
     #[test]
