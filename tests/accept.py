@@ -1,4 +1,5 @@
 """python3 tests/accept.py reference.log candidate.log candidate.wasm
+   python3 tests/accept.py --overlap paired.log candidate.wasm
 Score the frozen #3902 WASM observation bundle, not the engine's own confidence.
 """
 import hashlib
@@ -90,6 +91,30 @@ def ownership(test):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--overlap"]:
+        # #3911: E2/E4 in both orders, scored 280–680 ms after the second attack.
+        log, wasm = map(Path, sys.argv[2:])
+        lines = log.read_text().splitlines(keepends=True)
+        sha = hashlib.sha256(wasm.read_bytes()).hexdigest()
+        assert [s.split() for s in lines if s.startswith("BUILD ")] == [
+            ["BUILD", "baseline", "f22fcb0d5c5a9b28bc3d5f537d8cbcf18f3cf94ebd3b74aaa9dca8bea3219709"],
+            ["BUILD", "candidate", sha]]
+        rows = [s for s in lines if s.startswith("MIX ")]
+        assert len(rows) == 192
+        assert hashlib.sha256("".join(rows[:96]).encode()).hexdigest() == "5b9d49303766daf13d8423e5adfedc468445a5b016226d33b51438c0cf1395ed"
+        losses = []
+        for old, new in zip(rows[:96], rows[96:]):
+            a, b = json.loads(old[4:]), json.loads(new[4:])
+            case = (a["id"], a["second"], a["spacing"], a["db"])
+            assert b["name"] == "candidate" and b["before"] == 0, case
+            assert case == (b["id"], b["second"], b["spacing"], b["db"]), case
+            blocks = (b["good"], b["bad"], b["unknown"])
+            assert all(type(n) is int and n >= 0 for n in blocks) and sum(blocks) == 150, case
+            if b["good"] < a["good"] or b["bad"] > a["bad"]:
+                losses.append((case, (a["good"], a["bad"]), blocks[:2]))
+        assert not losses, ("overlap losses (good, bad)", losses)
+        print("OVERLAP PASS", sha, "96 pairs")
+        sys.exit(0)
     ref, candidate, wasm = map(Path, sys.argv[1:])
     assert hashlib.sha256(ref.read_bytes()).hexdigest() == "50d07327918376dcf7fed499793844a0c7c4130064c7c505dad35f07ab690aad"
     baseline = read(ref, "f22fcb0d5c5a9b28bc3d5f537d8cbcf18f3cf94ebd3b74aaa9dca8bea3219709")
