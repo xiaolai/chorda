@@ -95,5 +95,5 @@ fn recovers_missing_low_fundamental() {
     assert!(spectrum(&power, 6.).is_none());
     power[10] = 1.0;
     power[15] = 0.25;
-    assert!((spectrum(&power, 6.,).unwrap().primary - 30.0).abs() < 0.01);
+    assert!((spectrum(&power, 6.).unwrap().primary - 30.0).abs() < 0.01);
 }

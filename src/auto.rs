@@ -31,6 +31,7 @@ pub struct AutoTuner<const N: usize> {
     survey: Survey<N>,
     pitch: Option<f64>,
     tracked: Option<f64>,
+    ringing: Option<f64>,
     held: u8,
     attack: u8,
 }
@@ -43,6 +44,7 @@ impl<const N: usize> AutoTuner<N> {
             survey: Survey::new(),
             pitch: None,
             tracked: None,
+            ringing: None,
             held: 0,
             attack: 0,
         }
@@ -55,7 +57,9 @@ impl<const N: usize> AutoTuner<N> {
 
     /// Unknown during acquisition and while a possible move is unresolved.
     pub fn detected_capo(&self) -> Option<u8> {
-        self.survey.confirmed.filter(|_| !self.survey.moving)
+        self.survey
+            .confirmed
+            .filter(|_| self.survey.disputed.is_none())
     }
 
     // The shift vote is stricter (45 cents). A near-half-step outlier can
@@ -82,7 +86,8 @@ impl<const N: usize> AutoTuner<N> {
             self.survey.base = hop.targets_hz;
         }
         self.survey.tick(hop.manual);
-        self.pitch = None;
+        let last_primary = self.pitch.take();
+        let ringing = self.ringing.take();
         let pitch = spectrum(hop.power, hop.bin_hz);
         let sustaining = self.tracked.is_some();
         let old = self.tracked.take();
@@ -110,7 +115,23 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             None
         };
-        let note = note.filter(|n| !observation.explains_upper(n.hz));
+        // Distinguish an upper string that was already sounding from an upper
+        // string newly plucked over low residual energy. Only the former may
+        // be explained away by the onset of a lower harmonic series.
+        let sustained = |upper: f64| {
+            last_primary.is_some_and(|p| (p / upper - 1.).abs() < 0.012)
+                && (previous / upper - 1.).abs() < 0.012
+        };
+        let note = note.filter(|n| {
+            let continuing = ringing.is_some_and(|p| (n.hz / p - 1.).abs() < 0.012)
+                && old.is_some_and(|p| (hz / p - 1.).abs() < 0.012);
+            if (sustained(n.hz) || continuing) && observation.explains_upper(n.hz) {
+                self.ringing = Some(n.hz);
+                false
+            } else {
+                true
+            }
+        });
         // Only resolve harmonic ambiguity if the current spectrum still
         // supports the same lock. Never prime a new attack from the last note.
         let hz = note.as_ref().map_or(hz, |note| {
@@ -172,7 +193,7 @@ impl<const N: usize> AutoTuner<N> {
                         >= hop.power[(2.0 * hz / hop.bin_hz).round() as usize];
                 if self.survey.confirmed.is_none()
                     || hop.manual.is_some()
-                    || (!self.survey.moving
+                    || (self.survey.disputed.is_none()
                         && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
                         && Self::offset(note.hz, targets[slot]).is_some())
                 {
@@ -187,7 +208,7 @@ impl<const N: usize> AutoTuner<N> {
                 .targets_hz
                 .iter()
                 .any(|&t| Self::offset(hz, t).is_some());
-            if self.survey.moving || foreign {
+            if self.survey.disputed.is_some() || foreign {
                 self.tracker.release();
                 return Decision::Identifying;
             }
@@ -571,6 +592,24 @@ mod tests {
             matches!(decision, Decision::Locked { index: 0, .. }),
             "{decision:?}"
         );
+    }
+
+    #[test]
+    fn only_the_disputed_attack_can_retract_its_own_move() {
+        let base = tuning::GUITAR;
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        let e = |cents: f64| tuning::frequencies(base, 440.)[0] * 2.0_f64.powf(cents / 1200.);
+        feed(&mut tuner, base, [e(58.); 10], None, false);
+        assert_eq!(tuner.detected_capo(), None);
+        feed(&mut tuner, base, [e(50.); 10], None, false);
+        assert_eq!(tuner.detected_capo(), Some(0));
+        assert!((tuner.string_cents(0).unwrap() - 50.73).abs() < 0.1);
+        pluck(&mut tuner, base, 42, None, false);
+        pluck(&mut tuner, base, 45, None, false);
+        assert_eq!(tuner.detected_capo(), None);
     }
 
     #[test]

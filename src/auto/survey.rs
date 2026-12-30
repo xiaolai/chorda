@@ -9,7 +9,7 @@ struct Pluck {
 pub(super) struct Survey<const N: usize> {
     pub base: [f64; N],
     pub confirmed: Option<u8>,
-    pub moving: bool,
+    pub disputed: Option<u64>,
     tick: u64,
     votes: [Option<Pluck>; N],
     readings: [Option<Pluck>; N],
@@ -20,7 +20,7 @@ impl<const N: usize> Survey<N> {
         Self {
             base: [0.; N],
             confirmed: None,
-            moving: false,
+            disputed: None,
             tick: 0,
             votes: [None; N],
             readings: [None; N],
@@ -97,7 +97,7 @@ impl<const N: usize> Survey<N> {
                 self.readings.fill(None);
             }
             self.confirmed = Some(k);
-            self.moving = false;
+            self.disputed = None;
             for &p in self.votes.iter().flatten() {
                 if let Some(i) = owner(&self.base, k, p.hz) {
                     self.readings[i] = Some(p);
@@ -119,8 +119,11 @@ impl<const N: usize> Survey<N> {
             }
             if let Some(i) = owner(&self.base, k, sample.hz) {
                 self.readings[i] = Some(sample);
+                if self.disputed == Some(sample.tick) {
+                    self.disputed = None;
+                }
             } else {
-                self.moving = true;
+                self.disputed.get_or_insert(sample.tick);
             }
         }
     }
