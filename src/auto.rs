@@ -110,11 +110,7 @@ impl<const N: usize> AutoTuner<N> {
         }
         let pitch = fundamental(hop.power, hop.bin_hz);
         let sustaining = self.pitch.is_some();
-        let continuing = self
-            .pitch
-            .take()
-            .zip(pitch)
-            .is_some_and(|(old, hz)| (hz / old - 1.0).abs() < 0.01);
+        let old = self.pitch.take();
         let hz = match self.tracker.gate(&hop, pitch, sustaining) {
             Ok(hz) => hz,
             Err(rejected) => return rejected,
@@ -123,15 +119,49 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.release();
             return Decision::Muted;
         }
+        // 180 ms of stable evidence, longer than the ~150 ms attack.
+        const SETTLED: u8 = 10;
+        // Measure once against the current fret. On a ringing guitar a pair of
+        // strings can resemble partials of a nonexistent lower fundamental.
+        let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
+        let fret = self.capo();
+        let scale = 2.0_f64.powf(fret as f64 / 12.0);
+        let note = if N == 6 && self.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
+            let targets = std::array::from_fn(|i| hop.targets_hz[i] * scale);
+            self.tracker
+                .measure(hop.power, hop.bin_hz, &targets, previous)
+        } else {
+            None
+        };
+        // Only resolve harmonic ambiguity if the current spectrum still
+        // supports the same lock. Never prime a new attack from the last note.
+        let hz = note.as_ref().map_or(hz, |note| {
+            if (note.hz - previous).abs() >= 0.012 * previous || self.held == 0 {
+                return hz;
+            }
+            let r = note.hz / hz;
+            let bin = |p: f64| hop.power[(p / hop.bin_hz).round() as usize];
+            let subharmonic = r > 1.9
+                && (r / r.round() - 1.0).abs() < 0.018
+                && (r > 2.5 || bin(note.hz) > bin(hz));
+            let overtone = (2.0 * r - 1.0).abs() < 0.012
+                && self.held >= SETTLED
+                && old.is_some_and(|p| (p / previous - 1.0).abs() < 0.012);
+            if (subharmonic || overtone)
+                && Self::offset(note.hz, self.base[note.index] * scale).is_some()
+            {
+                note.hz
+            } else {
+                hz
+            }
+        });
+        let continuing = old.is_some_and(|p| (hz / p - 1.0).abs() < 0.01);
         self.pitch = Some(hz);
         self.held = if continuing {
             self.held.saturating_add(1)
         } else {
             1
         };
-        // A pluck's attack can suggest a subharmonic for ~150 ms. Require
-        // 180 ms between the first and final stable hop before casting a vote.
-        const SETTLED: u8 = 10;
         if hop.manual.is_some() {
             self.held = 0;
         } else {
@@ -146,39 +176,31 @@ impl<const N: usize> AutoTuner<N> {
                 }
             }
         }
-        let scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
+        let applied = 2.0_f64.powf(self.capo() as f64 / 12.0);
         for t in &mut hop.targets_hz {
-            *t *= scale;
+            *t *= applied;
         }
-        // The six-string tracker separates a fresh pluck from ringing strings.
-        // Its search starts at bin 9, so keep bass on the full-range estimator.
-        if N == 6 && self.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
-            let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
-            let targets = std::array::from_fn(|i| hop.targets_hz[i]);
-            if let Some(note) = self
-                .tracker
-                .measure(hop.power, hop.bin_hz, &targets, previous)
-            {
-                // Don't acquire a lower subharmonic just because it fits an
-                // open target. An existing lock can survive a stronger overtone.
-                if note.hz >= hz * (1.0 - 0.012) || (note.hz - previous).abs() < 0.012 * previous {
-                    let slot = hop
-                        .manual
-                        .filter(|&i| targets.get(i) == Some(&targets[note.index]))
-                        .unwrap_or(note.index);
-                    // A high pluck can outrank a body resonance, but not
-                    // a low string with a stronger second partial.
-                    let dominant_high = note.hz > 2.5 * hz
-                        && note.amplitude.powi(2)
-                            >= hop.power[(2.0 * hz / hop.bin_hz).round() as usize];
-                    if self.confirmed.is_none()
-                        || hop.manual.is_some()
-                        || (!self.moving
-                            && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
-                            && Self::offset(note.hz, targets[slot]).is_some())
-                    {
-                        return self.tracker.confirm(&hop, slot, note.hz);
-                    }
+        if let Some(note) = note.filter(|_| fret == self.capo()) {
+            let targets = &hop.targets_hz;
+            // Don't acquire a lower subharmonic just because it fits an
+            // open target. An existing lock can survive a stronger overtone.
+            if note.hz >= hz * (1.0 - 0.012) || (note.hz - previous).abs() < 0.012 * previous {
+                let slot = hop
+                    .manual
+                    .filter(|&i| targets.get(i) == Some(&targets[note.index]))
+                    .unwrap_or(note.index);
+                // A high pluck can outrank a body resonance, but not
+                // a low string with a stronger second partial.
+                let dominant_high = note.hz > 2.5 * hz
+                    && note.amplitude.powi(2)
+                        >= hop.power[(2.0 * hz / hop.bin_hz).round() as usize];
+                if self.confirmed.is_none()
+                    || hop.manual.is_some()
+                    || (!self.moving
+                        && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
+                        && Self::offset(note.hz, targets[slot]).is_some())
+                {
+                    return self.tracker.confirm(&hop, slot, note.hz);
                 }
             }
         }
@@ -434,6 +456,33 @@ mod tests {
             assert_eq!(tuner.detected_capo(), Some(k));
             assert!(tuner.string_cents(0).unwrap().abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn ringing_d_does_not_turn_a_fresh_g_into_a_virtual_low_g() {
+        let mut tuner = AutoTuner::new(0.0012);
+        let base = tuning::GUITAR;
+        for note in [40, 45, 50, 59] {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        // G3 plus the ringing D string's second partial also fit G2.
+        let mut power = [0.0; 513];
+        power[40] = 1.0;
+        power[60] = 0.25;
+        for _ in 0..16 {
+            let hop = Hop {
+                power: &power,
+                bin_hz: 196.0 / 40.0,
+                rms: 0.1,
+                targets_hz: tuning::frequencies(base, 440.0),
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            };
+            tuner.process(hop, |_| false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(0));
+        assert!(tuner.string_cents(3).unwrap().abs() < 0.1);
     }
 
     #[test]
