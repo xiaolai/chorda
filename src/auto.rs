@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_low_e_can_share_its_fourth_partial_with_the_ringing_high_e() {
+    fn overlapping_e_strings_follow_the_new_attack_in_both_directions() {
         let base = tuning::GUITAR;
         let mut tuner = AutoTuner::new(0.0012);
         for note in base {
@@ -568,12 +568,23 @@ mod tests {
         let mut power = [0.; 513];
         power[56] = 1.;
         let mut decision = Decision::Silent;
-        for frame in 0..22 {
+        for frame in 0..44 {
             if frame == 6 {
                 // The high E sustains while three lower partials enter together.
                 power[14] = 0.09;
                 power[28] = 0.0625;
                 power[42] = 0.01;
+            }
+            if frame == 22 {
+                assert!(matches!(decision, Decision::Locked { index: 0, .. }));
+                // Re-pluck the high string. Its upper partials rise and then
+                // fade; the lower series has been ringing throughout.
+                power[112] = 1.;
+                power[168] = 0.25;
+            }
+            if frame == 28 {
+                power[112] = 0.;
+                power[168] = 0.;
             }
             decision = tuner.process(
                 Hop {
@@ -589,7 +600,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(decision, Decision::Locked { index: 0, .. }),
+            matches!(decision, Decision::Locked { index: 5, .. }),
             "{decision:?}"
         );
     }
