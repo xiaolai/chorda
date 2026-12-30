@@ -116,10 +116,13 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             1
         };
+        // A pluck's attack can suggest a subharmonic for ~150 ms. Require
+        // 200 ms between the first and final stable hop before casting a vote.
+        const SETTLED: u8 = 11;
         if hop.manual.is_none() {
-            if self.held == 6 {
+            if self.held == SETTLED {
                 self.observe(hz);
-            } else if self.held > 6 {
+            } else if self.held > SETTLED {
                 // Let the attack settle without casting another vote.
                 let (last, ttl) = &mut self.recent[N - 1];
                 if *ttl > 0 && (hz / *last - 1.0).abs() < 0.01 {
@@ -130,21 +133,6 @@ impl<const N: usize> AutoTuner<N> {
         let scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
         for t in &mut hop.targets_hz {
             *t *= scale;
-        }
-        // A new pluck can lock before it has lasted long enough to vote.
-        // Don't tell the player to retune against a possibly obsolete fret.
-        if hop.manual.is_none() && self.confirmed.is_some() {
-            let foreign = !hop
-                .targets_hz
-                .iter()
-                .any(|&t| Self::offset(hz, t).is_some());
-            if self.held == 6 {
-                self.moving |= foreign;
-            }
-            if self.moving || foreign {
-                self.tracker.release();
-                return Decision::Identifying;
-            }
         }
         // The six-string tracker separates a fresh pluck from ringing strings.
         // Its search starts at bin 9, so keep bass on the full-range estimator.
@@ -162,8 +150,30 @@ impl<const N: usize> AutoTuner<N> {
                         .manual
                         .filter(|&i| targets.get(i) == Some(&targets[note.index]))
                         .unwrap_or(note.index);
-                    return self.tracker.confirm(&hop, slot, note.hz);
+                    if self.confirmed.is_none()
+                        || hop.manual.is_some()
+                        || (!self.moving
+                            && (note.hz > 2.5 * hz || (note.hz / hz - 1.0).abs() < 0.012)
+                            && Self::offset(note.hz, targets[slot]).is_some())
+                    {
+                        return self.tracker.confirm(&hop, slot, note.hz);
+                    }
                 }
+            }
+        }
+        // A new pluck can lock before it has lasted long enough to vote.
+        // Don't tell the player to retune against a possibly obsolete fret.
+        if hop.manual.is_none() && self.confirmed.is_some() {
+            let foreign = !hop
+                .targets_hz
+                .iter()
+                .any(|&t| Self::offset(hz, t).is_some());
+            if self.held == SETTLED {
+                self.moving |= foreign;
+            }
+            if self.moving || foreign {
+                self.tracker.release();
+                return Decision::Identifying;
             }
         }
         // Ignore short attack resonances before the normal three-hop lock.
@@ -239,6 +249,11 @@ impl<const N: usize> AutoTuner<N> {
         let (index, _) = winners.next().unwrap();
         if index >= 12 && winners.next().is_none() {
             let k = (index - 12) as u8;
+            // Overlapping strings can leave an old majority after a move.
+            // Don't reinstate that offset until the outlier is displaced.
+            if self.moving && k == self.capo() && best < distinct as u32 {
+                return;
+            }
             if k != self.capo() {
                 self.tracker.release();
             }
@@ -301,7 +316,7 @@ mod tests {
             let moving = tuner.detected_capo().is_some();
             for (i, &note) in base.iter().enumerate() {
                 let result = pluck(&mut tuner, base, note + k, None, false);
-                if moving && i == 0 {
+                if moving && i < 4 {
                     assert_eq!(tuner.detected_capo(), None);
                     assert!(!matches!(result, Decision::Locked { .. }));
                 }
