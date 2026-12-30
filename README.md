@@ -38,6 +38,13 @@ let detected = tuner.detected_capo(); // None while unknown; Some(0) is open.
   15 seconds. Repeat after moving or removing the capo. The tuner needs a
   unique shared shift of 0–12 semitones across all but one distinct open
   pitch (minimum three). Manual and rejected speaker tones do not vote.
+  Mute between consecutive identical pitches: without a gap, the second
+  pluck can sound like the first note's sustain.
+- `string_cents(i)` retains settled AUTO readings for up to 15 seconds.
+  Selecting a string manually clears its reading, not the applied capo.
+  A sustained pitch more than 55 cents from every current target suspends
+  AUTO guidance: it might be a capo move. Pluck the other strings to
+  establish the shift again; an ambiguous last note may need another pluck.
 - `capo()` is the applied offset, initially zero. Ambiguous evidence leaves
   the last setting in place. Changing base targets resets it. Until confirmed,
   string labels and directions use the current setting; `pitch_hz()` reports

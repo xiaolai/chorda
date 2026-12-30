@@ -31,6 +31,7 @@ pub struct AutoTuner<const N: usize> {
     pitch: Option<f64>,
     held: u8,
     attack: u8,
+    fresh: usize,
     recent: [(f64, u16); N],
 }
 
@@ -45,6 +46,7 @@ impl<const N: usize> AutoTuner<N> {
             pitch: None,
             held: 0,
             attack: 0,
+            fresh: 0,
             recent: [(0.0, 0); N],
         }
     }
@@ -92,8 +94,19 @@ impl<const N: usize> AutoTuner<N> {
             *self = Self::new(self.tracker.noise_floor_rms);
             self.base = hop.targets_hz;
         }
-        for (_, ttl) in &mut self.recent {
-            *ttl = ttl.saturating_sub(1);
+        // Manual adjustment invalidates that string's last AUTO reading,
+        // even if the player has not plucked it yet.
+        let selected = hop
+            .manual
+            .and_then(|i| self.base.get(i))
+            .zip(self.detected_capo())
+            .map(|(open, k)| open * 2.0_f64.powf(k as f64 / 12.0));
+        for (p, ttl) in &mut self.recent {
+            *ttl = if selected.is_some_and(|target| Self::offset(*p, target).is_some()) {
+                0
+            } else {
+                ttl.saturating_sub(1)
+            };
         }
         let pitch = fundamental(hop.power, hop.bin_hz);
         let sustaining = self.pitch.is_some();
@@ -119,7 +132,9 @@ impl<const N: usize> AutoTuner<N> {
         // A pluck's attack can suggest a subharmonic for ~150 ms. Require
         // 200 ms between the first and final stable hop before casting a vote.
         const SETTLED: u8 = 11;
-        if hop.manual.is_none() {
+        if hop.manual.is_some() {
+            self.held = 0;
+        } else {
             if self.held == SETTLED {
                 self.observe(hz);
             } else if self.held > SETTLED && self.held <= SETTLED + 10 {
@@ -210,7 +225,13 @@ impl<const N: usize> AutoTuner<N> {
             .recent
             .iter()
             .position(|&(old, ttl)| ttl > 0 && (hz / old).log2().abs() < 0.5 / 12.0)
+            .or_else(|| self.recent.iter().position(|&(_, ttl)| ttl == 0))
             .unwrap_or(0);
+        // Only the suffix played since the last complete set can vote.
+        // Repeating a pitch within that suffix doesn't grow it.
+        if start < N - self.fresh {
+            self.fresh += 1;
+        }
         self.recent[start..].rotate_left(1);
         self.recent[N - 1] = (hz, 750); // 15 s at a 20 ms hop
         let distinct = self
@@ -220,13 +241,14 @@ impl<const N: usize> AutoTuner<N> {
             .filter(|(i, t)| !self.base[..*i].contains(t))
             .count();
         let required = distinct.saturating_sub(1).max(3);
-        if self.recent.iter().filter(|x| x.1 > 0).count() < required {
+        let fresh = &self.recent[N - self.fresh..];
+        if fresh.iter().filter(|x| x.1 > 0).count() < required {
             return;
         }
         // Absolute octaves matter. Include down-tunings as competing explanations,
         // but never apply a negative capo. Unisons cannot add votes.
         let mut votes = [0_u16; 25];
-        for &(p, ttl) in &self.recent {
+        for &(p, ttl) in fresh {
             if ttl == 0 {
                 continue;
             }
@@ -250,16 +272,13 @@ impl<const N: usize> AutoTuner<N> {
         let (index, _) = winners.next().unwrap();
         if index >= 12 && winners.next().is_none() {
             let k = (index - 12) as u8;
-            // Overlapping strings can leave an old majority after a move.
-            // Don't reinstate that offset until the outlier is displaced.
-            if self.moving && k == self.capo() && best < distinct as u32 {
-                return;
-            }
             if k != self.capo() {
                 self.tracker.release();
+                self.recent[..N - self.fresh].fill((0.0, 0));
             }
-            // A partial match during a move must not discard the votes
-            // needed to recognize the complete new set.
+            if best == distinct as u32 {
+                self.fresh = 0;
+            }
             self.confirmed = Some(k);
             self.moving = false;
         }
@@ -398,6 +417,47 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_bass_pitches_do_not_invent_an_intermediate_fret() {
+        let mut tuner = AutoTuner::new(0.0012);
+        let base = tuning::BASS;
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(0));
+        for note in [38, 43, 48] {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        // Old 33 plus fresh 38, 43, 48 would falsely confirm fret 5.
+        assert_eq!(tuner.detected_capo(), None);
+        assert_eq!(
+            pluck(&mut tuner, base, 48, None, false),
+            Decision::Identifying
+        );
+        pluck(&mut tuner, base, 53, None, false);
+        assert_eq!(tuner.detected_capo(), Some(10));
+    }
+
+    #[test]
+    fn one_outlier_does_not_block_fresh_agreement_on_the_same_fret() {
+        let mut tuner = AutoTuner::new(0.0012);
+        let base = tuning::GUITAR;
+        for note in base {
+            pluck(&mut tuner, base, note + 2, None, false);
+        }
+        let sharp = tuning::frequencies([42], 440.0)[0] * 2.0_f64.powf(65.0 / 1200.0);
+        assert_eq!(
+            feed(&mut tuner, base, [sharp; 20], None, false),
+            Decision::Identifying
+        );
+        assert_eq!(tuner.detected_capo(), None);
+        for &note in &base[1..] {
+            pluck(&mut tuner, base, note + 2, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(2));
+        assert_eq!(tuner.string_cents(0), None);
+    }
+
+    #[test]
     fn reversing_order_after_removal_uses_the_entire_new_set() {
         let mut tuner = AutoTuner::new(0.0012);
         let base = tuning::UKULELE_LOW_G;
@@ -435,6 +495,28 @@ mod tests {
         );
         assert_eq!(tuner.pitch_hz(), None);
         assert_eq!(tuner.detected_capo(), None);
+    }
+
+    #[test]
+    fn manual_selection_expires_only_its_reading_and_cannot_prime_an_auto_vote() {
+        let base = tuning::UKULELE;
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in [69, 62] {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        let hz = tuning::frequencies([66], 440.0)[0];
+        feed(&mut tuner, base, [hz; 10], Some(2), false);
+        feed(&mut tuner, base, [hz; 10], None, false);
+        assert_eq!(tuner.detected_capo(), None);
+        feed(&mut tuner, base, [hz], None, false);
+        assert_eq!(tuner.detected_capo(), Some(2));
+        pluck(&mut tuner, base, 71, None, false);
+        feed(&mut tuner, base, [0.0], Some(1), false);
+        assert_eq!(tuner.string_cents(1), None);
+        pluck(&mut tuner, base, 62, Some(1), false);
+        pluck(&mut tuner, base, 62, None, false);
+        assert_eq!(tuner.detected_capo(), Some(2));
+        assert!((0..4).all(|i| tuner.string_cents(i).is_some()));
     }
 
     #[test]
