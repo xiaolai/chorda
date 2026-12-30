@@ -41,6 +41,9 @@ let detected = tuner.detected_capo(); // None while unknown; Some(0) is open.
   Mute between consecutive identical pitches: without a gap, the second
   pluck can sound like the first note's sustain.
 - `string_cents(i)` retains settled AUTO readings for up to 15 seconds.
+  These are historical snapshots, not a second realtime needle. For the active
+  string use the current `Decision::Locked` reading. A single attack owns at
+  most one string per shift hypothesis; an exactly ambiguous match abstains.
   Selecting a string manually clears its reading, not the applied capo.
   A sustained pitch more than 55 cents from every current target suspends
   AUTO guidance: it might be a capo move. Pluck the other strings to
@@ -67,3 +70,11 @@ anti-aliasing, preset selection, reference playback, chimes and frame transport.
 Run `cargo test --locked --offline` for the standalone regressions and
 `cargo build --locked --offline --target wasm32-unknown-unknown` for the Rust
 WebAssembly library. The Tonus integration separately exercises real recordings.
+
+## Regression checks
+
+Run `cargo test --locked --release -- --include-ignored` for the full 44,616
+ordered capo transitions in addition to the fast tests. The separate
+`tests/accept.py` gate compares two release-WASM observation logs and checks
+the candidate binary hash. Use the #3902 replay bundle for the input hashes,
+reference log, audio adapters and mutation checks. Recordings are not vendored.

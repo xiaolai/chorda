@@ -38,10 +38,7 @@ impl<const N: usize> Survey<N> {
         }
         if let (Some(i), Some(k)) = (manual, self.confirmed) {
             for entry in self.votes.iter_mut().chain(&mut self.readings) {
-                if entry.is_some_and(|p| {
-                    p.assign(&self.base, k.into(), 55.)
-                        .is_some_and(|(j, _)| j == i)
-                }) {
+                if entry.is_some_and(|p| p.reading(&self.base, k).is_some_and(|(j, _)| j == i)) {
                     *entry = None;
                 }
             }
@@ -95,24 +92,21 @@ impl<const N: usize> Survey<N> {
             .count();
         let required = distinct.saturating_sub(1).max(3);
         let played = self.votes.iter().flatten().count();
-        if let Some(k) = (played >= required)
-            .then(|| self.winner(required))
-            .flatten()
-        {
+        if let Some(k) = self.winner(played, required) {
             if self.confirmed != Some(k) || played >= distinct {
                 self.readings.fill(None);
             }
             self.confirmed = Some(k);
             self.disputed = None;
             for &p in self.votes.iter().flatten() {
-                if let Some((i, reading)) = p.assign(&self.base, k.into(), 55.) {
+                if let Some((i, reading)) = p.reading(&self.base, k) {
                     self.readings[i] = Some(reading);
                 }
             }
             if played >= distinct {
                 self.votes.fill(None);
                 // A foreign last attack can be the start of a move.
-                if sample.assign(&self.base, k.into(), 55.).is_none() {
+                if sample.reading(&self.base, k).is_none() {
                     self.votes[N - 1] = Some(sample);
                 }
             }
@@ -123,7 +117,7 @@ impl<const N: usize> Survey<N> {
                     *cell = None;
                 }
             }
-            if let Some((i, reading)) = sample.assign(&self.base, k.into(), 55.) {
+            if let Some((i, reading)) = sample.reading(&self.base, k) {
                 self.readings[i] = Some(reading);
                 if self.disputed == Some(sample.tick) {
                     self.disputed = None;
@@ -134,14 +128,17 @@ impl<const N: usize> Survey<N> {
         }
     }
 
-    fn winner(&self, required: usize) -> Option<u8> {
+    fn winner(&self, played: usize, required: usize) -> Option<u8> {
+        if played < required {
+            return None;
+        }
         // Negative shifts compete but cannot be applied as a capo.
         let mut votes = [0_u16; 25];
-        for p in self.votes.iter().flatten() {
-            // Score each shift separately. Even an ambiguous spectrum can
-            // contribute at most one string to a given hypothesis.
-            for (index, mask) in votes.iter_mut().enumerate() {
-                if let Some((i, _)) = p.assign(&self.base, index as i16 - 12, 45.) {
+        // Even an ambiguous spectrum contributes at most one string per shift.
+        for (index, mask) in votes.iter_mut().enumerate() {
+            let scale = 2.0_f64.powf((index as f64 - 12.) / 12.);
+            for p in self.votes.iter().flatten() {
+                if let Some((i, _)) = p.assign(&self.base, scale, 45.) {
                     *mask |= 1 << i;
                 }
             }
@@ -151,15 +148,19 @@ impl<const N: usize> Survey<N> {
         let mut winners = scores.iter().enumerate().filter(|(_, n)| **n == best);
         let (index, _) = winners.next()?;
         (best >= required as u32 && index >= 12 && winners.next().is_none())
-            .then_some(index.saturating_sub(12) as u8)
+            .then(|| (index - 12) as u8)
     }
 }
 
 // Wider than the voting tolerance. Only one physical target may own a pluck.
 // Exact unisons use the first index; equidistant distinct targets abstain.
 impl Pluck {
-    fn assign(self, base: &[f64], k: i16, tolerance: f64) -> Option<(usize, Self)> {
-        let scale = 2.0_f64.powf(k as f64 / 12.);
+    fn reading(self, base: &[f64], k: u8) -> Option<(usize, Self)> {
+        self.assign(base, 2.0_f64.powf(k as f64 / 12.), 55.)
+    }
+
+    fn assign(self, base: &[f64], scale: f64, tolerance: f64) -> Option<(usize, Self)> {
+        let limit = 2.0_f64.powf(tolerance / 1200.);
         [Some(self.hz), self.alternative]
             .into_iter()
             .flatten()
@@ -168,18 +169,48 @@ impl Pluck {
                 let mut best = f64::INFINITY;
                 let mut slot = None;
                 for (i, &open) in base.iter().enumerate() {
-                    let cents = (unshifted / open).log2().abs() * 1200.;
-                    if cents > tolerance || base[..i].contains(&open) {
+                    let distance = (unshifted / open).max(open / unshifted);
+                    if distance > limit || base[..i].contains(&open) {
                         continue;
                     }
-                    if (cents - best).abs() < 1e-9 {
+                    if (distance - best).abs() < 1e-12 {
                         slot = None;
-                    } else if cents < best {
-                        best = cents;
+                    } else if distance < best {
+                        best = distance;
                         slot = Some(i);
                     }
                 }
                 slot.map(|i| (i, Pluck { hz, ..self }))
             })
     }
+}
+
+#[test]
+fn an_alias_can_contest_another_fret_but_cannot_supply_two_strings() {
+    let mut survey = Survey::new();
+    survey.base = crate::tuning::frequencies(crate::tuning::GUITAR, 440.);
+    let [low, a, d, g, b, high] = survey.base;
+    for hz in [a, d, g] {
+        survey.tick(None);
+        survey.observe(hz, hz);
+    }
+    survey.tick(None);
+    survey.observe(high, low);
+    assert_eq!(survey.confirmed, None);
+    survey.tick(None);
+    survey.observe(b, b);
+    assert_eq!(survey.confirmed, Some(0));
+    assert!(survey.cents(5, 0).is_some());
+    assert!(survey.cents(0, 0).is_none());
+
+    let mut shifted = Survey::new();
+    shifted.base = survey.base;
+    for hz in [a, d, g, b] {
+        shifted.tick(None);
+        shifted.observe(hz * 2., hz * 2.);
+    }
+    shifted.tick(None);
+    shifted.observe(low, high * 2.);
+    assert_eq!(shifted.confirmed, Some(12));
+    assert!(shifted.cents(5, 12).is_some());
 }
