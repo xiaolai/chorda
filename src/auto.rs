@@ -213,7 +213,7 @@ impl<const N: usize> AutoTuner<N> {
             hop.power,
             hop.bin_hz,
             manual_string,
-            last.is_some(),
+            sustaining,
             prior.and_then(|p| p.slot.map(|s| (s, p.hz))),
         );
         let voting = self.tracker.sources.voting();
@@ -309,7 +309,7 @@ impl<const N: usize> AutoTuner<N> {
                 return Decision::Identifying;
             }
             GateKind::AttackWait => {
-                self.tracker.clear_live_lock(true);
+                self.tracker.clear_live_lock(false);
                 return Decision::Identifying;
             }
             GateKind::TooFar => {
@@ -1300,5 +1300,36 @@ mod tests {
             assert_eq!(feed(&mut t2, base, [hz], Some(5), false), Decision::Identifying);
         }
         assert_eq!(t2.tracker.active().unwrap().phase, PluckPhase::Acquiring { hops: 0 });
+    }
+
+    #[test]
+    fn attack_wait_preserves_challenger_without_premature_lock() {
+        // N = 4 (UKULELE) ensures `note = None` so cold-start hops hit `GateKind::AttackWait`.
+        // Hop 0 opens active at 440.0 Hz (self.attack = 4). Hops 1..=3 feed 446.5 Hz
+        // (+1.48%, >= 1.2% away) while AttackWait counts down 3 -> 2 -> 1: AttackWait
+        // must preserve challenger so hop 3 promotes with slot=None, Acquiring { hops: 0 },
+        // smoothed_hz=None, held=3 (zero premature lock leak, kills W2-1 mutant).
+        let base = tuning::UKULELE;
+        let mut tuner = AutoTuner::new(0.0012);
+        assert_eq!(feed(&mut tuner, base, [440.0], None, false), Decision::Identifying);
+        let init_id = tuner.tracker.active().unwrap().id;
+        for hop_i in 0..3 {
+            let d = feed(&mut tuner, base, [446.5], None, false);
+            assert_eq!(d, Decision::Identifying, "hop {hop_i} must stay Identifying");
+            if hop_i < 2 {
+                assert_eq!(
+                    tuner.tracker.challenger().map(|c| c.hops),
+                    Some(hop_i as u8 + 1),
+                    "AttackWait must not wipe challenger on hop {hop_i}"
+                );
+            }
+        }
+        let active = tuner.tracker.active().unwrap();
+        assert!(active.id > init_id);
+        assert_eq!(active.slot, None);
+        assert_eq!(active.phase, PluckPhase::Acquiring { hops: 0 });
+        assert_eq!(active.smoothed_hz, None);
+        assert_eq!(active.held, 3);
+        assert!(tuner.tracker.challenger().is_none());
     }
 }

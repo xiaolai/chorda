@@ -640,21 +640,20 @@ impl Tracker {
             return Self::outcome(promoted, out_hz, acquired);
         }
         self.miss_streak = self.miss_streak.saturating_add(1);
-        if self.miss_streak >= 3 {
+        if self.miss_streak >= 3 && cand.hops == 1 {
+            // Retire chaotic immortal `active` only when the challenger itself is
+            // not building a coherent 2-hop run (`cand.hops == 1`), preserving
+            // 2-hop candidate progress and `legacy_889` zero audio diffs.
             let replaced = Pluck {
                 id: cand.onset,
                 origin: cand.origin,
                 phase: PluckPhase::Acquiring {
-                    hops: if suppress_lock { 0 } else { cand.hops.min(2) },
+                    hops: u8::from(!suppress_lock),
                 },
                 slot: cand.slot,
                 hz: cand.hz,
                 smoothed_hz: None,
-                held: if self.manual_string.is_none() {
-                    cand.stable_hops
-                } else {
-                    0
-                },
+                held: u8::from(self.manual_string.is_none()),
                 obs_hz,
                 settlement: Settlement::Unsettled,
             };
@@ -669,7 +668,6 @@ impl Tracker {
             return Self::outcome(replaced, None, false);
         }
         cand.hops = cand.hops.min(2);
-        cand.stable_hops = cand.stable_hops.min(2);
         self.challenger = Some(cand);
         // Live lock identity (`id`, `slot`, `hz`, `smoothed_hz`, `phase`, `settlement`)
         // stays untouched on a 1..=2 hop challenger. Reset unsettled `held` and any
