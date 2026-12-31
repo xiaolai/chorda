@@ -165,9 +165,10 @@ impl Sources {
             }
             if a.frames == 4 {
                 // S2: Harmonic-family inhibition. A higher candidate whose target is
-                // a 2x..=4x integer multiple of another string with an active, rising
-                // fundamental (and no non-shared h=3 partial of its own) is riding the
-                // lower string's overtones (e.g. 3*E2 ≈ B3), not a separate stroke.
+                // a 2x..=4x integer multiple of another string with an active, audible
+                // fundamental that is itself rising (a.votes[low] > 0 or h=1 rising)
+                // and whose fundamental exceeds the candidate's h=1 amplitude is riding
+                // the lower string's overtones (e.g. 3*E2 ≈ B3), not a separate stroke.
                 let is_harmonic_alias = |cand: usize| -> bool {
                     targets.iter().enumerate().any(|(low, &low_t)| {
                         if low == cand {
@@ -179,10 +180,12 @@ impl Sources {
                             return false;
                         }
                         let low_h1 = families[low][0];
-                        let low_rising =
-                            low_h1.amp > gate && (low_h1.rise > contrast || a.masks[low] & 1 != 0);
-                        let cand_has_h3 = a.masks[cand] & 0b0100 != 0 && families[cand][2].amp > gate;
-                        low_rising && !cand_has_h3
+                        let cand_h1 = families[cand][0];
+                        let low_attacking = low_h1.amp > gate
+                            && (a.votes[low] > 0.0 || low_h1.rise > contrast || a.masks[low] & 1 != 0);
+                        let cand_has_h3 =
+                            a.masks[cand] & 0b0100 != 0 && families[cand][2].amp > gate;
+                        low_attacking && (!cand_has_h3 || low_h1.amp >= cand_h1.amp)
                     })
                 };
                 let (i, score) = a
@@ -312,19 +315,22 @@ impl Sources {
             note.amplitude = note.amplitude.max(p.amp);
         }
         if note.count == 0 {
-            // S3: Never self-blacklist a still-sounding string whose fundamental
-            // is audible and NOT explained as a harmonic of another residual tail
-            // (e.g., a brief >1.2% pick scrape during a same-string re-pick).
-            let f0 = families[index][0];
-            let still_own_f0 = f0.amp > gate
-                && !targets.iter().enumerate().any(|(slot, &t)| {
-                    let ratio = f0.hz / t;
-                    slot != index
-                        && residual & (1 << slot) != 0
-                        && ratio >= 1.9
-                        && (ratio / ratio.round() - 1.).abs() < 0.032
-                });
-            if self.residual != 0 && voice.frames >= 20 && !still_own_f0 {
+            // S3: Never self-blacklist a still-sounding string when ANY audible
+            // partial (not just h=1, which may dip briefly during a pick scrape)
+            // is unexplained as an integer harmonic of another residual tail.
+            let unexplained_partial = families[index].iter().enumerate().any(|(j, q)| {
+                let h = (j + 1) as f64;
+                let pq = q.hz * h;
+                q.amp > gate
+                    && !targets.iter().enumerate().any(|(slot, &t)| {
+                        let ratio = pq / t;
+                        slot != index
+                            && residual & (1 << slot) != 0
+                            && ratio >= 0.968
+                            && (ratio / ratio.round() - 1.).abs() < 0.032
+                    })
+            });
+            if self.residual != 0 && voice.frames >= 20 && !unexplained_partial {
                 self.residual |= 1 << index;
             }
             self.voice = None;
@@ -473,6 +479,43 @@ mod tests {
         }
         assert!(!s.is_tail(0), "re-picked E2 must never be blacklisted by B3 alias");
         assert_ne!(s.owner(), Some(4), "B3 alias must never steal E2");
+
+        // Verify clean h.min(4.0 / h) weighting separately from residual exclusion (kills mutant 7).
+        let mut s_w = Sources {
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 0,
+                mask: 0b1011,
+                hz: TARGETS[0],
+                frames: 5,
+                masked: true,
+            }),
+            ..Default::default()
+        };
+        let e2_w_best = Note {
+            index: 0,
+            hz: TARGETS[0],
+            score: 1.0,
+            count: 3,
+            amplitude: 0.12,
+        };
+        let w_peaks = [
+            peak(TARGETS[0], 0.10),
+            peak(TARGETS[0] * 2.0, 0.10),
+            peak(TARGETS[0] * 4.0 * 2.0_f64.powf(12.0 / 1200.0), 0.10),
+        ];
+        let w_out = s_w
+            .follow(
+                &w_peaks,
+                &TARGETS,
+                0.004,
+                (PluckId(6), Some((0, TARGETS[0]))),
+                &e2_w_best,
+            )
+            .expect("weighted E2 must remain tracked");
+        let w_cents = (w_out.hz / TARGETS[0]).log2() * 1200.0;
+        // Weighted (1, 2, 1): 12/4 = 3.0¢; unweighted (1, 1, 1): 12/3 = 4.0¢.
+        assert!(w_cents < 3.4, "expected h.min(4/h) weighting ~3.0¢, got {w_cents:.2}¢");
     }
 
     #[test]
