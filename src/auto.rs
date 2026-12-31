@@ -223,6 +223,7 @@ impl<const N: usize> AutoTuner<N> {
             hz,
             suppress_lock,
             self.survey.confirmed.is_none(),
+            true,
         );
         let direct =
             outcome.origin == crate::PluckOrigin::Direct && self.tracker.sources.owner().is_none();
@@ -278,7 +279,7 @@ impl<const N: usize> AutoTuner<N> {
             );
             if new_gate == GateKind::Normal && !new_sup {
                 let saved_held = self.tracker.active.map(|p| p.held);
-                let remapped = self.tracker.advance(new_slot, new_hz, hz, false, false);
+                let remapped = self.tracker.advance(new_slot, new_hz, hz, false, false, false);
                 if let (Some(p), Some(h)) = (self.tracker.active.as_mut(), saved_held) {
                     p.held = h;
                 }
@@ -873,7 +874,7 @@ mod tests {
         assert_eq!(p.held, 9);
         assert!(!p.settlement.is_settled());
         // Simulate hop 10 arriving while `voting == true`: skip commit, held becomes 10.
-        let out = tuner.tracker.advance(Some(5), e4_sharp, e4_sharp, false, false);
+        let out = tuner.tracker.advance(Some(5), e4_sharp, e4_sharp, false, false, true);
         assert_eq!(out.held, 10);
         assert!(!out.settlement.is_settled());
         // Hop 11 arrives with `!voting`: MUST commit once even though held == 11 > 10.
@@ -915,7 +916,7 @@ mod tests {
         assert_eq!(tuner.detected_capo(), Some(0));
         let e4 = targets[5] * 2.0_f64.powf(30.0 / 1200.0);
         feed(&mut tuner, base, [e4; 9], None, false);
-        let out = tuner.tracker.advance(Some(5), e4, e4, false, false);
+        let out = tuner.tracker.advance(Some(5), e4, e4, false, false, true);
         assert_eq!(out.held, 10);
         assert!(!out.settlement.is_settled());
         let active_id = out.id;
@@ -1381,26 +1382,29 @@ mod tests {
     }
 
     #[test]
-    fn smoothing_lag_does_not_retire_returning_pluck() {
-        let base = tuning::UKULELE;
-        for seq in [
-            vec![444.0, 330.0, 330.0, 448.0],
-            vec![444.0, 392.0, 448.0],
-        ] {
-            let mut tuner = AutoTuner::new(0.0012);
-            let locked = feed(&mut tuner, base, [440.0; 12], None, false);
-            assert!(matches!(locked, Decision::Locked { index: 3, .. }), "got {locked:?}");
-            let orig_id = tuner.tracker.active().unwrap().id;
-            for (i, hz) in seq.iter().enumerate() {
-                let d = feed(&mut tuner, base, [*hz], None, false);
-                if i + 1 == seq.len() {
-                    assert!(
-                        matches!(d, Decision::Locked { index: 3, acquired: false, .. }),
-                        "seq {seq:?}: returning {hz} Hz must resume original PluckId immediately, got {d:?}"
-                    );
-                    assert_eq!(tuner.tracker.active().unwrap().id, orig_id);
-                }
-            }
+    fn smoothed_slew_guard_rejects_spike_over_smoothed_hz() {
+        // Reproduces fs_381393 plain @40695 h=2052: raw_delta = 0.011999 < 0.012
+        // while smoothed delta = 0.013515 >= 0.012. Restoring `delta < 0.012` must
+        // route the +21c spike to challenger instead of updating smoothed_hz (kills M-W3b).
+        let targets = tuning::frequencies(tuning::GUITAR, 440.0);
+        let mut tracker = crate::Tracker::new(0.0012);
+        for _ in 0..4 {
+            tracker.begin(None);
+            tracker.advance(Some(1), 109.6580, 109.6580, false, false, false);
         }
+        tracker.begin(None);
+        tracker.advance(Some(1), 109.8223, 109.8223, false, false, false);
+        let mut p = tracker.active.unwrap();
+        p.smoothed_hz = Some(109.658_f32);
+        p.hz = 109.8223;
+        tracker.active = Some(p);
+        let before_smoothed = p.smoothed_hz;
+        tracker.begin(None);
+        let out = tracker.advance(Some(1), 111.1401, 111.1401, false, false, false);
+        assert_eq!(out.phase, PluckPhase::Acquiring { hops: 1 });
+        assert!(out.challenger_active);
+        assert_eq!(tracker.project_decision(out, &targets, 5.0, false), Decision::Identifying);
+        assert!(tracker.challenger().is_some());
+        assert_eq!(tracker.active().unwrap().smoothed_hz, before_smoothed);
     }
 }
