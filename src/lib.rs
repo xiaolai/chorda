@@ -72,6 +72,11 @@ pub(crate) enum PluckPhase {
     /// Currently published live pluck (or foreign/disputed-suppressed while
     /// tracking for capo survey vote).
     Locked,
+    /// Latched manual-string mismatch: emits `Decision::WrongString { target }`
+    /// on every continuous wrong-string hop with `smoothed_hz = None` (zero
+    /// oscillation back to `Identifying` and zero stale arrow reuse) until
+    /// pitch changes, silence/bleed releases, or `manual_string` changes.
+    WrongString { target: usize },
 }
 
 /// Strictly monotonic settlement receipt carried on the single live `Pluck`.
@@ -349,7 +354,8 @@ impl Tracker {
     /// - `active.hz` never jumps by >= 1.2% without replacing `active` with a new `PluckId`.
     /// - `challenger` never mutates, shadows, or clears `active` until confirmed at 3 hops.
     /// - Slot changes on continuous pitch reattribute in place without reminting `PluckId`.
-    /// - `WrongString` clears both `active` and `challenger`.
+    /// - `WrongString` latches `PluckPhase::WrongString { target }` with `smoothed_hz = None`
+    ///   and clears `challenger` (zero oscillation, zero stale arrow reuse).
     fn advance(
         &mut self,
         slot: Option<usize>,
@@ -397,9 +403,7 @@ impl Tracker {
             if same_continuous_slot && !suppress_lock {
                 if let Some(target) = manual_string {
                     if slot != Some(target) {
-                        self.active = None;
-                        self.challenger = None;
-                        return Self::wrong_outcome(p, target);
+                        return self.latch_wrong_string(p, target);
                     }
                 }
                 if p.origin == PluckOrigin::Direct && !p.settlement.is_settled() {
@@ -472,9 +476,7 @@ impl Tracker {
                         if next_hops >= 3 {
                             if let Some(target) = manual_string {
                                 if slot != Some(target) {
-                                    self.active = None;
-                                    self.challenger = None;
-                                    return Self::wrong_outcome(p, target);
+                                    return self.latch_wrong_string(p, target);
                                 }
                             }
                             p.phase = PluckPhase::Locked;
@@ -486,6 +488,13 @@ impl Tracker {
                                 hops: next_hops.min(2),
                             };
                         }
+                    }
+                    PluckPhase::WrongString { target } => {
+                        if manual_string == Some(target) && slot != Some(target) {
+                            return self.latch_wrong_string(p, target);
+                        }
+                        p.phase = PluckPhase::Acquiring { hops: 1 };
+                        p.smoothed_hz = None;
                     }
                     PluckPhase::Locked => {
                         let smoothed = match p.smoothed_hz {
@@ -562,9 +571,18 @@ impl Tracker {
         if cand.hops >= 3 && (!suppress_lock || cand.slot.is_none()) {
             if let Some(target) = self.manual_string {
                 if cand.slot != Some(target) {
-                    self.active = None;
-                    self.challenger = None;
-                    return Self::wrong_outcome(active, target);
+                    let rejected = Pluck {
+                        id: cand.onset,
+                        origin: cand.origin,
+                        phase: PluckPhase::WrongString { target },
+                        slot: cand.slot,
+                        hz: cand.hz,
+                        smoothed_hz: None,
+                        held: 0,
+                        obs_hz,
+                        settlement: Settlement::Unsettled,
+                    };
+                    return self.latch_wrong_string(rejected, target);
                 }
             }
             let (phase, smoothed_hz, out_hz, acquired) = if suppress_lock {
@@ -635,11 +653,16 @@ impl Tracker {
         }
     }
 
-    fn wrong_outcome(p: Pluck, target: usize) -> StepOutcome {
+    fn latch_wrong_string(&mut self, mut p: Pluck, target: usize) -> StepOutcome {
+        p.phase = PluckPhase::WrongString { target };
+        p.smoothed_hz = None;
+        p.held = 0;
+        self.active = Some(p);
+        self.challenger = None;
         StepOutcome {
             id: p.id,
             origin: p.origin,
-            phase: PluckPhase::Acquiring { hops: 0 },
+            phase: p.phase,
             slot: None,
             smoothed_hz: None,
             held: 0,
@@ -933,10 +956,46 @@ mod tests {
             );
             assert_eq!(tracker.measurement.is_none(), expected == Decision::Muted);
             if expected == (Decision::WrongString { target: 2 }) {
-                assert!(tracker.active().is_none());
+                let a = tracker.active().unwrap();
+                assert_eq!(a.phase, PluckPhase::WrongString { target: 2 });
+                assert_eq!(a.smoothed_hz, None);
+                assert_eq!(tracker.locked_pair(), None);
                 assert!(tracker.challenger().is_none());
             }
         }
+    }
+
+    #[test]
+    fn wrong_string_stays_latched_without_oscillation_until_release() {
+        let mut tracker = Tracker::new(0.0012);
+        let mut psd = [0.0; BINS + 1];
+        psd[19] = 1.0;
+        let expected = [
+            Decision::Identifying,
+            Decision::Identifying,
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+            Decision::WrongString { target: 2 },
+        ];
+        for (i, want) in expected.into_iter().enumerate() {
+            let mut input = hop(&psd);
+            input.manual = Some(2);
+            assert_eq!(tracker.process(input, |_| false), want, "hop {i}");
+            assert_eq!(tracker.locked_pair(), None, "hop {i} must never leak a lock");
+        }
+        // Silence releases the latch cleanly.
+        let silent_psd = [0.0; BINS + 1];
+        let mut silent = hop(&silent_psd);
+        silent.rms = 0.0;
+        silent.manual = Some(2);
+        assert_eq!(tracker.process(silent, |_| false), Decision::Silent);
+        assert!(tracker.active().is_none());
+        assert!(tracker.challenger().is_none());
     }
 
     #[test]
@@ -1213,7 +1272,7 @@ mod tests {
             }
         );
 
-        // WrongString via challenger promotion clears BOTH active and challenger.
+        // WrongString via challenger promotion latches WrongString, clears smoothed_hz/lock/challenger.
         let mut tracker = Tracker::new(0.0012);
         tracker.begin(Some(2));
         for _ in 0..3 {
@@ -1231,7 +1290,10 @@ mod tests {
         tracker.begin(Some(2));
         let o = tracker.advance(Some(0), 82.4, 82.4, false, false);
         assert_eq!(o.wrong_string, Some(2));
-        assert!(tracker.active().is_none());
+        let latched = tracker.active().unwrap();
+        assert_eq!(latched.phase, PluckPhase::WrongString { target: 2 });
+        assert_eq!(latched.smoothed_hz, None);
+        assert_eq!(tracker.locked_pair(), None);
         assert!(tracker.challenger().is_none());
 
         // Stale Sources::onset (id <= active.id) must never steal or renew active (kills M1).
