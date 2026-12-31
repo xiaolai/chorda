@@ -411,6 +411,11 @@ mod tests {
         }
         assert!(survey.retune_by_id(PluckId(2), target_a));
         assert_eq!(survey.confirmed, None, "retune must not cast a second vote");
+        assert_eq!(
+            survey.votes.iter().flatten().count(),
+            3,
+            "retune must not insert a duplicate vote entry"
+        );
         survey.assert_single_record_invariants();
 
         // Advance with g and b to confirm capo 0; then expire all records after 750 ticks.
