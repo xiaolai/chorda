@@ -393,7 +393,6 @@ impl Sources {
         }
         if !voice.masked && voice.frames > 20 {
             self.voice = None;
-            self.residual = 0;
             return None;
         }
         voice.masked = true;

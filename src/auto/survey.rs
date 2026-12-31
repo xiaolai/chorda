@@ -203,7 +203,12 @@ impl<const N: usize> Survey<N> {
                 *cell = None;
             }
         }
-        if self.readings[mapped_slot].is_none() {
+        let replace = match self.readings[mapped_slot] {
+            None => true,
+            Some(existing_idx) => self.records[existing_idx as usize]
+                .is_none_or(|existing| existing.id.0 < rec.id.0),
+        };
+        if replace {
             self.readings[mapped_slot] = Some(idx);
         }
         self.gc_unreferenced();
@@ -523,6 +528,36 @@ mod tests {
         // Manual selection of slot 0 must clear it despite >55¢ drift.
         survey.tick(Some(0));
         assert_eq!(survey.cents(0, 0), None);
+        survey.assert_single_record_invariants();
+    }
+
+    #[test]
+    fn reattribute_replaces_older_reading_on_occupied_slot() {
+        let mut survey = Survey::new();
+        let freqs = tuning::frequencies([40, 45, 46, 55, 59, 64], 440.0);
+        survey.base = freqs;
+        // Settle 40, 46, 55, 59, 64 first, then 45 at +40¢ (completes pass, retires votes).
+        for (seq, &i) in [0usize, 2, 3, 4, 5].iter().enumerate() {
+            survey.tick(None);
+            survey.commit_settled(PluckId(seq as u64 + 1), freqs[i], freqs[i]);
+        }
+        let p1_id = PluckId(10);
+        let hz_p40 = freqs[1] * 2.0_f64.powf(40.0 / 1200.0);
+        let hz_p59 = freqs[1] * 2.0_f64.powf(59.0 / 1200.0);
+        survey.tick(None);
+        survey.commit_settled(p1_id, hz_p40, hz_p40);
+        assert_eq!(survey.confirmed, Some(0));
+        assert!((survey.cents(2, 0).unwrap()).abs() < 0.01);
+        for _ in 0..10 {
+            survey.tick(None);
+        }
+        assert!(survey.retune_by_id(p1_id, hz_p59));
+        survey.reattribute_by_id(p1_id, Some(2));
+        let slot2 = survey.cents(2, 0).expect("newer reading must survive on occupied slot 2");
+        assert!(
+            (slot2 - (-41.0)).abs() < 0.1,
+            "expected newer -41¢ reading on slot 2, got {slot2}"
+        );
         survey.assert_single_record_invariants();
     }
 }

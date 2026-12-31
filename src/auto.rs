@@ -313,7 +313,9 @@ impl<const N: usize> AutoTuner<N> {
                 return Decision::Identifying;
             }
             GateKind::TooFar => {
-                self.tracker.clear_live_lock(slot.is_some());
+                if !outcome.challenger_active {
+                    self.tracker.clear_live_lock(slot.is_some());
+                }
                 return Decision::Identifying;
             }
             GateKind::Normal => {}
@@ -1086,7 +1088,7 @@ mod tests {
                 |_| false,
             );
         }
-        for _ in 0..8 {
+        for _ in 0..9 {
             tuner_a.process(
                 Hop {
                     power: &clean_a,
@@ -1103,22 +1105,20 @@ mod tests {
         assert_eq!(
             tuner_a.detected_capo(),
             None,
-            "5th capo vote must require 10 consecutive stable obs_hz hops"
+            "5th capo vote must require 10 consecutive stable obs_hz hops (9th still unsettled)"
         );
-        for _ in 0..2 {
-            tuner_a.process(
-                Hop {
-                    power: &clean_a,
-                    bin_hz: bin_hz_a,
-                    rms: 0.1,
-                    targets_hz: targets,
-                    manual: None,
-                    tolerance_cents: 5.0,
-                    noise_gate_rms: 0.004,
-                },
-                |_| false,
-            );
-        }
+        tuner_a.process(
+            Hop {
+                power: &clean_a,
+                bin_hz: bin_hz_a,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
         assert_eq!(tuner_a.detected_capo(), Some(0));
 
         // (b) Open guitar confirmed with first 5 strings (E2, A2, D3, G3, B3),
@@ -1149,7 +1149,7 @@ mod tests {
                 |_| false,
             );
         }
-        for _ in 0..8 {
+        for _ in 0..9 {
             tuner_b.process(
                 Hop {
                     power: &clean_b,
@@ -1166,22 +1166,66 @@ mod tests {
         assert_eq!(
             tuner_b.string_cents(5),
             None,
-            "E4 Survey reading must require 10 consecutive stable 330 Hz obs_hz hops"
+            "E4 Survey reading must require 10 consecutive stable 330 Hz obs_hz hops (9th still unsettled)"
         );
-        for _ in 0..2 {
-            tuner_b.process(
-                Hop {
-                    power: &clean_b,
-                    bin_hz: 5.5,
-                    rms: 0.1,
-                    targets_hz: targets,
-                    manual: None,
-                    tolerance_cents: 5.0,
-                    noise_gate_rms: 0.004,
-                },
-                |_| false,
+        tuner_b.process(
+            Hop {
+                power: &clean_b,
+                bin_hz: 5.5,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        assert!(tuner_b.string_cents(5).is_some());
+    }
+
+    #[test]
+    fn too_far_challenger_preserves_incumbent_ukulele_lock() {
+        let base = tuning::UKULELE;
+        let targets = tuning::frequencies(base, 440.0);
+        for (init_hz, init_hops, far_hz, expected_slot) in [
+            (440.0, 8usize, 220.0, 3usize),
+            (targets[0], 12usize, targets[0] / 2.0, 0usize),
+        ] {
+            let mut tuner = AutoTuner::new(0.0012);
+            assert_eq!(tuner.detected_capo(), None);
+            let locked = feed(&mut tuner, base, vec![init_hz; init_hops], None, false);
+            assert!(
+                matches!(locked, Decision::Locked { index, .. } if index == expected_slot),
+                "expected initial lock on slot {expected_slot}, got {locked:?}"
+            );
+            let id_before = tuner.tracker.active().unwrap().id;
+            let smoothed_before = tuner.tracker.active().unwrap().smoothed_hz;
+            let far = feed(&mut tuner, base, [far_hz], None, false);
+            assert_eq!(far, Decision::Identifying);
+            assert_eq!(tuner.tracker.active().unwrap().phase, PluckPhase::Locked);
+            assert_eq!(tuner.tracker.active().unwrap().smoothed_hz, smoothed_before);
+            let resumed = feed(&mut tuner, base, [init_hz], None, false);
+            assert!(
+                matches!(resumed, Decision::Locked { index, acquired: false, .. } if index == expected_slot),
+                "return after 1-hop TooFar ({far_hz} Hz) must resume slot {expected_slot} immediately: {resumed:?}"
+            );
+            assert_eq!(tuner.tracker.active().unwrap().id, id_before);
+        }
+    }
+
+    #[test]
+    fn manual_mode_slotless_challenger_emits_identifying_not_wrong_string() {
+        let base = tuning::UKULELE;
+        let mut tuner = AutoTuner::new(0.0012);
+        let locked = feed(&mut tuner, base, [440.0; 8], Some(3), false);
+        assert!(matches!(locked, Decision::Locked { index: 3, .. }), "got {locked:?}");
+        for hop_i in 0..4 {
+            let d = feed(&mut tuner, base, [220.0], Some(3), false);
+            assert_eq!(
+                d,
+                Decision::Identifying,
+                "unassignable slot=None pitch on hop {hop_i} must emit Identifying, not WrongString"
             );
         }
-        assert!(tuner_b.string_cents(5).is_some());
     }
 }

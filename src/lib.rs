@@ -483,7 +483,7 @@ impl Tracker {
                         let next_hops = hops.saturating_add(1);
                         if next_hops >= 3 {
                             if let Some(target) = manual_string {
-                                if slot != Some(target) {
+                                if slot.is_some_and(|s| s != target) {
                                     return self.latch_wrong_string(p, target);
                                 }
                             }
@@ -498,7 +498,7 @@ impl Tracker {
                         }
                     }
                     PluckPhase::WrongString { target } => {
-                        if manual_string == Some(target) && slot != Some(target) {
+                        if manual_string == Some(target) && slot.is_some_and(|s| s != target) {
                             return self.latch_wrong_string(p, target);
                         }
                         p.phase = PluckPhase::Acquiring { hops: 1 };
@@ -590,7 +590,7 @@ impl Tracker {
         // `suppress_lock` is true.
         if cand.hops >= 3 && (!suppress_lock || cand.slot.is_none()) {
             if let Some(target) = self.manual_string {
-                if cand.slot != Some(target) {
+                if cand.slot.is_some_and(|s| s != target) {
                     let rejected = Pluck {
                         id: cand.onset,
                         origin: cand.origin,
@@ -1140,6 +1140,39 @@ mod tests {
             }
         }
         assert!(recovered, "strong fundamental-only E4 recovery must not stay permanently suppressed as residual");
+    }
+
+    #[test]
+    fn fading_unmasked_pluck_preserves_residual_mask() {
+        let mut tracker = Tracker::new(0.0012);
+        let mut power = [0.0; 513];
+        power[56] = 0.04 * 0.04; // E4 (~328 Hz)
+        for _ in 0..18 {
+            tracker.process(hop(&power), |_| false);
+        }
+        // Loud D3 (bins 25 & 50) takes over unmasked for 30 hops.
+        power[25] = 0.16 * 0.16;
+        power[50] = 0.08 * 0.08;
+        let mut saw_d3 = false;
+        for _ in 0..30 {
+            if matches!(tracker.process(hop(&power), |_| false), Decision::Locked { index: 2, .. }) {
+                saw_d3 = true;
+            }
+        }
+        assert!(saw_d3, "D3 must acquire before fade");
+        // D3 fades for 1 hop then stops; unchanged E4 tail must stay suppressed.
+        power[25] = 0.01 * 0.01;
+        power[50] = 0.005 * 0.005;
+        tracker.process(hop(&power), |_| false);
+        power[25] = 0.0;
+        power[50] = 0.0;
+        for i in 0..10 {
+            let d = tracker.process(hop(&power), |_| false);
+            assert!(
+                !matches!(d, Decision::Locked { .. }),
+                "unchanged E4 tail must stay suppressed after D3 fades and stops (hop {i}): {d:?}"
+            );
+        }
     }
 
     #[test]
