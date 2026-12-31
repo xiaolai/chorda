@@ -278,6 +278,12 @@ impl<const N: usize> AutoTuner<N> {
                 None,
             );
             if new_gate == GateKind::Normal && !new_sup {
+                if let Some(p) = self.tracker.active.as_mut() {
+                    if p.settlement.is_settled() && (new_hz / hz - 1.0).abs() < 0.012 {
+                        p.hz = new_hz;
+                        p.obs_hz = hz;
+                    }
+                }
                 let saved_held = self.tracker.active.map(|p| p.held);
                 let remapped = self.tracker.advance(new_slot, new_hz, hz, false, false, false);
                 if let (Some(p), Some(h)) = (self.tracker.active.as_mut(), saved_held) {
@@ -1423,5 +1429,70 @@ mod tests {
         assert_eq!(tracker.project_decision(out, &targets, 5.0, false), Decision::Identifying);
         assert!(tracker.challenger().is_some());
         assert_eq!(tracker.active().unwrap().smoothed_hz, before_smoothed);
+    }
+
+    #[test]
+    fn capo_remap_preserves_settled_pluck_id_on_harmonic_spectrum() {
+        // Codex #4003 P1: GUITAR settles MIDI 47, 52, 57, 61, then sustains
+        // bin_hz = 48000/8192, power[16] = 0.1225, power[32] = 1.0 (obs_hz = 93.75 Hz,
+        // pre-capo measure() prefers 187.5 Hz). On the 5th vote confirming capo 2,
+        // aligning active.hz/obs_hz on remap must preserve PluckId and settlement
+        // across capo confirmation and the next 4 identical hops (kills M-W3c).
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+        let mut tuner = AutoTuner::new(0.0012);
+        for midi in [47u8, 52, 57, 61] {
+            pluck(&mut tuner, base, midi, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), None);
+        let bin_hz = 48000.0 / 8192.0;
+        let mut power = [0.0; 513];
+        power[16] = 0.1225;
+        power[32] = 1.0;
+        let mut confirm_id = None;
+        for _ in 0..40 {
+            tuner.process(
+                Hop {
+                    power: &power,
+                    bin_hz,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+            if tuner.detected_capo() == Some(2) {
+                let a = tuner.tracker.active().unwrap();
+                assert!(a.settlement.is_settled(), "active must stay settled on capo confirm");
+                confirm_id = Some(a.id);
+                break;
+            }
+        }
+        let id = confirm_id.expect("capo 2 must confirm on harmonic spectrum");
+        for hop_i in 0..4 {
+            tuner.process(
+                Hop {
+                    power: &power,
+                    bin_hz,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+            let a = tuner.tracker.active().unwrap();
+            assert_eq!(
+                a.id, id,
+                "post-remap hop {hop_i} must keep original PluckId without reminting"
+            );
+            assert!(
+                a.settlement.is_settled(),
+                "post-remap hop {hop_i} must keep settled state"
+            );
+        }
     }
 }

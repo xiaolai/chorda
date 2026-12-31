@@ -474,7 +474,12 @@ impl Tracker {
             && (obs_hz / p.obs_hz - 1.0).abs() >= 0.012
             && (hz / obs_hz - 1.0).abs() >= 0.012;
         let manual_retarget =
-            manual_string.is_some_and(|target| slot != p.slot && slot != Some(target));
+            manual_string.is_some_and(|target| slot != p.slot && slot != Some(target))
+                && !matches!(
+                    p.phase,
+                    PluckPhase::WrongString { target }
+                        if manual_string == Some(target) && slot.is_some_and(|s| s != target)
+                );
         if delta < 0.012 && raw_delta < 0.012 && !obs_jump && !manual_retarget {
             // Continuous pitch trajectory: drop any transient challenger and keep `active.id`.
             self.challenger = None;
@@ -1594,13 +1599,14 @@ mod tests {
         }
         assert!(matches!(locked, Decision::Locked { index: 0, .. }), "got {locked:?}");
         let orig_id = tracker.active().unwrap().id;
+        let orig_smoothed = tracker.active().unwrap().smoothed_hz;
         for hz in [248.17, 203.35, 247.56] {
             let d = run(&mut tracker, hz);
             assert_eq!(d, Decision::Identifying);
             let a = tracker.active().unwrap();
             assert_eq!(a.id, orig_id);
             assert_eq!(a.phase, PluckPhase::Locked);
-            assert!(a.smoothed_hz.is_some());
+            assert_eq!(a.smoothed_hz, orig_smoothed);
         }
         let resumed = run(&mut tracker, 82.4);
         assert!(
@@ -1608,5 +1614,50 @@ mod tests {
             "returning E2 must resume Locked immediately, got {resumed:?}"
         );
         assert_eq!(tracker.active().unwrap().id, orig_id);
+    }
+
+    #[test]
+    fn wrong_string_stays_latched_across_non_target_midpoint_wobble() {
+        // Codex #4003 P1: UKULELE manual=Some(1) latches WrongString on 415 Hz;
+        // alternating 416 Hz <-> 415 Hz (0.24%) across the G4/A4 midpoint must stay
+        // latched on WrongString { target: 1 } without oscillating (kills M-W3d).
+        let targets = tuning::frequencies(tuning::UKULELE, 440.0);
+        let mut tracker = Tracker::new(0.0012);
+        let mut run = |hz: f64| {
+            tracker.begin(Some(1));
+            let slot = {
+                let mut best = (0usize, f64::MAX);
+                for (i, &t) in targets.iter().enumerate() {
+                    let c = (1200.0 * (hz / t).log2()).abs();
+                    if c < best.1 {
+                        best = (i, c);
+                    }
+                }
+                Some(best.0)
+            };
+            let out = tracker.advance(slot, hz, hz, false, false, false);
+            let decision = if let Some(target) = out.wrong_string {
+                Decision::WrongString { target }
+            } else {
+                tracker.project_decision(out, &targets, 5.0, false)
+            };
+            (slot, decision)
+        };
+        let mut latched = Decision::Silent;
+        for _ in 0..12 {
+            latched = run(415.0).1;
+        }
+        assert_eq!(latched, Decision::WrongString { target: 1 });
+        for i in 0..6 {
+            let hz = if i % 2 == 0 { 416.0 } else { 415.0 };
+            let (slot, d) = run(hz);
+            let expected_slot = if i % 2 == 0 { Some(3) } else { Some(0) };
+            assert_eq!(slot, expected_slot);
+            assert_eq!(
+                d,
+                Decision::WrongString { target: 1 },
+                "hop {i} at {hz} Hz oscillated instead of staying latched"
+            );
+        }
     }
 }
