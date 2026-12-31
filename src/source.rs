@@ -242,6 +242,7 @@ impl Sources {
             self.voice = None;
             return None;
         }
+        let residual = self.residual;
         let voice = self.voice.as_mut()?;
         // Use the accepted trajectory, not the last individual peak, as
         // the reference for a settled source. A short chain of overlapping
@@ -253,6 +254,7 @@ impl Sources {
             index,
             ..Note::default()
         };
+        let mut weight = 0.0;
         for (j, p) in families[index].iter().enumerate() {
             if voice.mask & (1 << j) == 0 || p.amp <= gate * 0.25 {
                 continue;
@@ -260,8 +262,23 @@ impl Sources {
             if voice.frames >= 3 && (p.hz / reference - 1.).abs() > 0.012 {
                 continue;
             }
-            note.hz += p.amp * p.hz;
-            note.score += p.amp;
+            // B1 (S1): Exclude harmonics (h >= 2 ONLY — NEVER h = 1, e.g. E4 = 4*E2!)
+            // colliding within ±3.2% of a ringing residual string's fundamental.
+            let h = (j + 1) as f64;
+            if j >= 1 {
+                let partial_hz = p.hz * h;
+                if targets.iter().enumerate().any(|(slot, &t)| {
+                    slot != index
+                        && residual & (1 << slot) != 0
+                        && (partial_hz / t - 1.).abs() < 0.032
+                }) {
+                    continue;
+                }
+            }
+            // Match Tracker::measure / pitch.rs inharmonicity weighting.
+            let w = p.amp * h.min(4.0 / h);
+            note.hz += w * p.hz;
+            weight += w;
             note.count += 1;
             note.amplitude = note.amplitude.max(p.amp);
         }
@@ -274,14 +291,16 @@ impl Sources {
             self.voice = None;
             return None;
         }
-        note.hz /= note.score;
+        note.hz /= weight;
+        note.score = best.score.max(weight);
         // A still-ringing open string can be a partial of this note.
         // Never reintroduce its peak via the full-spectrum estimate.
         if best.index == index
             && voice.mask & 1 != 0
             && !targets.iter().enumerate().any(|(slot, &hz)| {
                 let h = (hz / note.hz).round();
-                self.residual & (1 << slot) != 0
+                slot != index
+                    && residual & (1 << slot) != 0
                     && h >= 2.
                     && (hz / (h * note.hz) - 1.).abs() < 0.032
             })
@@ -301,5 +320,118 @@ impl Sources {
         }
         voice.masked = true;
         Some(note)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGETS: [f64; 6] = [82.4069, 110.0, 146.8324, 195.9977, 246.9417, 329.6276];
+
+    fn peak(hz: f64, amp: f64) -> Peak {
+        Peak { hz, amp, rise: 0.0 }
+    }
+
+    #[test]
+    fn b1_excludes_residual_partial_only_for_h_ge_2_and_weights_inharmonicity() {
+        let e2_flat = TARGETS[0] * 2.0_f64.powf(-30.0 / 1200.0);
+        let mut s = Sources {
+            residual: 1 << 4, // ringing B3 colliding with E2's h=3
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 0,
+                mask: 0b1111,
+                hz: e2_flat,
+                frames: 5,
+                masked: true,
+            }),
+            ..Default::default()
+        };
+        let best = Note {
+            index: 0,
+            hz: e2_flat,
+            score: 1.0,
+            count: 4,
+            amplitude: 0.2,
+        };
+        let peaks = [
+            peak(e2_flat, 0.12),
+            peak(e2_flat * 2.0, 0.10),
+            peak(TARGETS[4], 0.30),
+            peak(e2_flat * 4.0 * 2.0_f64.powf(15.0 / 1200.0), 0.08),
+        ];
+        let out = s
+            .follow(&peaks, &TARGETS, 0.004, (PluckId(6), Some((0, e2_flat as f32))), &best)
+            .expect("E2 must remain tracked");
+        let err_cents = (out.hz / e2_flat).log2() * 1200.0;
+        assert!(err_cents < 5.0, "B3 residual pulled E2 sharp: {err_cents:.2}¢");
+
+        // E4 h=1 (= 4*E2) must NEVER be excluded when E2 is residual.
+        let mut s2 = Sources {
+            residual: 1 << 0,
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 5,
+                mask: 0b0011,
+                hz: TARGETS[5],
+                frames: 5,
+                masked: true,
+            }),
+            ..Default::default()
+        };
+        let e4_best = Note {
+            index: 5,
+            hz: TARGETS[5],
+            score: 1.0,
+            count: 2,
+            amplitude: 0.15,
+        };
+        let e4_peaks = [peak(TARGETS[5], 0.15), peak(TARGETS[5] * 2.0, 0.08)];
+        assert!(s2
+            .follow(
+                &e4_peaks,
+                &TARGETS,
+                0.004,
+                (PluckId(6), Some((5, TARGETS[5] as f32))),
+                &e4_best,
+            )
+            .is_some());
+
+        // Verify h.min(4.0 / h) weighting with best.hz > 0.6% away (kills M7).
+        let mut s_w = Sources {
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 0,
+                mask: 0b1011,
+                hz: TARGETS[0],
+                frames: 5,
+                masked: true,
+            }),
+            ..Default::default()
+        };
+        let e2_w_best = Note {
+            index: 0,
+            hz: TARGETS[0] * 2.0_f64.powf(20.0 / 1200.0),
+            score: 1.0,
+            count: 3,
+            amplitude: 0.12,
+        };
+        let w_peaks = [
+            peak(TARGETS[0], 0.10),
+            peak(TARGETS[0] * 2.0, 0.10),
+            peak(TARGETS[0] * 4.0 * 2.0_f64.powf(12.0 / 1200.0), 0.10),
+        ];
+        let w_out = s_w
+            .follow(
+                &w_peaks,
+                &TARGETS,
+                0.004,
+                (PluckId(6), Some((0, TARGETS[0] as f32))),
+                &e2_w_best,
+            )
+            .expect("weighted E2 must remain tracked");
+        let w_cents = (w_out.hz / TARGETS[0]).log2() * 1200.0;
+        assert!((w_cents - 3.0).abs() < 0.2, "expected ~3.0¢, got {w_cents:.2}¢");
     }
 }
