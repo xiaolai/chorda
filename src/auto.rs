@@ -932,5 +932,35 @@ mod tests {
         assert!(!tuner.tracker.active().unwrap().settlement.is_settled());
         assert!(tuner.tracker.challenger().is_some());
         tuner.survey.assert_single_record_invariants();
+
+        // Also test a Settled active with held == SETTLED: a 1-hop challenger 1.5% away
+        // must NOT retune the settled record under active.id (kills M7 in auto.rs).
+        let mut t2 = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut t2, base, note, None, false);
+        }
+        let settled_before = t2.string_cents(5).unwrap();
+        let mut p2 = t2.tracker.active().unwrap();
+        p2.held = 10;
+        t2.tracker.active = Some(p2);
+        let shifted = targets[5] * 1.015;
+        t2.process(
+            Hop {
+                power: &power,
+                bin_hz: shifted / 80.0,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        assert!(t2.tracker.challenger().is_some());
+        assert!(
+            (t2.string_cents(5).unwrap() - settled_before).abs() < 0.01,
+            "1-hop challenger must never retune settled record under active.id"
+        );
+        t2.survey.assert_single_record_invariants();
     }
 }

@@ -1107,6 +1107,7 @@ mod tests {
             let out = tracker.advance(Some(0), 82.4, 82.4, false, false);
             assert_eq!(out.phase, PluckPhase::Acquiring { hops: expected_hops });
             assert_eq!(tracker.active().unwrap().id, a.id);
+            assert_eq!(tracker.active().unwrap().phase, PluckPhase::Locked);
             assert_eq!(tracker.active().unwrap().held, a.held);
             assert_eq!(tracker.active().unwrap().hz, a.hz);
             assert!(tracker.active().unwrap().settlement.is_settled());
@@ -1121,6 +1122,13 @@ mod tests {
         assert_eq!(out.held, a.held + 1);
         assert!(out.settlement.is_settled());
         assert!(tracker.challenger().is_none());
+
+        // A >=1% pitch move restarts `held = 1` without rolling back monotonic Settlement.
+        tracker.begin(None);
+        let moved = tracker.advance(Some(2), 148.5, 148.5, false, false);
+        assert_eq!(moved.id, a.id);
+        assert_eq!(moved.held, 1);
+        assert!(moved.settlement.is_settled());
 
         let d = tracker.project_decision(out, &targets, 4.0, false);
         assert!(matches!(d, Decision::Locked { index: 2, acquired: false, .. }));
@@ -1218,5 +1226,21 @@ mod tests {
         assert_eq!(o.wrong_string, Some(2));
         assert!(tracker.active().is_none());
         assert!(tracker.challenger().is_none());
+
+        // Stale Sources::onset (id <= active.id) must never steal or renew active (kills M1).
+        let mut stale = Tracker::new(0.0012);
+        for _ in 0..4 {
+            stale.begin(None);
+            stale.advance(Some(2), 146.8, 146.8, false, false);
+        }
+        let active = stale.active().unwrap();
+        let mut s = Sources::default();
+        s.seed_onset_for_test(active.id, 2, 146.8);
+        stale.sources = s;
+        stale.begin(None);
+        let kept = stale.advance(Some(2), 146.8, 146.8, false, false);
+        assert_eq!(kept.id, active.id);
+        assert_eq!(kept.origin, PluckOrigin::Direct);
+        assert_eq!(kept.held, active.held + 1);
     }
 }

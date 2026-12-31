@@ -67,6 +67,18 @@ impl Sources {
             .map(|v| v.id)
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_onset_for_test(&mut self, id: PluckId, index: usize, hz: f64) {
+        self.voice = Some(Voice {
+            id,
+            index,
+            mask: 0b0011,
+            hz,
+            frames: 1,
+            masked: true,
+        });
+    }
+
     pub(super) fn voting(&self) -> bool {
         self.attack
             .as_ref()
@@ -381,7 +393,9 @@ mod tests {
 
     #[test]
     fn b1a_excludes_residual_partial_only_for_h_ge_2() {
-        let e2_flat = TARGETS[0] * 2.0_f64.powf(-30.0 / 1200.0);
+        // -12¢ puts B3/3 ≈ +10¢ inside ±1.2% of reference so B1a exclusion (not the
+        // reference gate) is what prevents B3 residual from pulling E2 sharp (kills M11).
+        let e2_flat = TARGETS[0] * 2.0_f64.powf(-12.0 / 1200.0);
         let mut s = Sources {
             residual: 1 << 4, // ringing B3 colliding with E2's h=3
             voice: Some(Voice {
@@ -412,6 +426,38 @@ mod tests {
             .expect("E2 must remain tracked");
         let err_cents = (out.hz / e2_flat).log2() * 1200.0;
         assert!(err_cents < 5.0, "B3 residual pulled E2 sharp: {err_cents:.2}¢");
+
+        // A unison-tuned residual string must NEVER exclude h=1 (kills M10).
+        let mut unison_targets = TARGETS;
+        unison_targets[1] = TARGETS[0];
+        let mut s_uni = Sources {
+            residual: 1 << 0,
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 1,
+                mask: 0b0001,
+                hz: TARGETS[0],
+                frames: 5,
+                masked: true,
+            }),
+            ..Default::default()
+        };
+        let uni_best = Note {
+            index: 1,
+            hz: TARGETS[0],
+            score: 1.0,
+            count: 1,
+            amplitude: 0.15,
+        };
+        assert!(s_uni
+            .follow(
+                &[peak(TARGETS[0], 0.15)],
+                &unison_targets,
+                0.004,
+                (PluckId(6), Some((1, TARGETS[0] as f32))),
+                &uni_best,
+            )
+            .is_some());
 
         // E4 h=1 (= 4*E2) must NEVER be excluded when E2 is residual.
         let mut s2 = Sources {
@@ -575,6 +621,41 @@ mod tests {
         assert!(
             !s.is_tail(1),
             "A2 must not self-blacklist during a pick scrape"
+        );
+
+        // Complement: when ALL audible partials are integer harmonics of residual E2,
+        // B3 MUST still be blacklisted after >= 20 frames (kills M14).
+        let mut s_tail = Sources {
+            residual: 1 << 0, // residual E2
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 4, // B3 ≈ 3*E2
+                mask: 0b0011,
+                hz: TARGETS[4],
+                frames: 25,
+                masked: false,
+            }),
+            ..Default::default()
+        };
+        let best_b3 = Note {
+            index: 4,
+            hz: TARGETS[4],
+            score: 1.0,
+            count: 2,
+            amplitude: 0.06,
+        };
+        // Only peaks explained by E2 harmonics (3*E2, 6*E2) shifted >1.2% from reference.
+        let tail_only = [peak(TARGETS[0] * 3.0 * 1.02, 0.05), peak(TARGETS[0], 0.08)];
+        let _ = s_tail.follow(
+            &tail_only,
+            &TARGETS,
+            0.004,
+            (PluckId(30), Some((4, TARGETS[4] as f32))),
+            &best_b3,
+        );
+        assert!(
+            s_tail.is_tail(4),
+            "harmonic-only tail of residual E2 must still blacklist B3"
         );
     }
 }

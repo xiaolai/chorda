@@ -395,7 +395,8 @@ mod tests {
         );
         survey.assert_single_record_invariants();
 
-        // Advance with g and b to confirm capo 0; then expire all records after 750 ticks.
+        // Advance with g and b to confirm capo 0; then verify retune_by_id
+        // updates the cell in place without triggering resolve()/disputed (kills M8).
         for (i, hz) in [g, b].into_iter().enumerate() {
             survey.tick(None);
             survey.commit_settled(PluckId(i as u64 + 10), hz, hz);
@@ -403,6 +404,14 @@ mod tests {
         assert_eq!(survey.confirmed, Some(0));
         let a_cents = survey.cents(1, 0).unwrap();
         assert!((a_cents - 1200. * 1.02_f64.log2()).abs() < 0.01);
+        assert_eq!(survey.disputed, None);
+        // Move a by +3.1% from 1.02*a (wait: 1.02*1.031 = 1.0516 -> >50¢, triggers disputed if resolve runs!).
+        let a_sharp = a * 1.02 * 1.031;
+        assert!(survey.retune_by_id(PluckId(2), a_sharp));
+        assert_eq!(
+            survey.disputed, None,
+            "retune_by_id must not call resolve() or cast a capo dispute"
+        );
         survey.assert_single_record_invariants();
         for _ in 0..760 {
             survey.tick(None);
