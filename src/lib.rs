@@ -383,11 +383,11 @@ impl Tracker {
             };
             self.active = Some(created);
             self.challenger = None;
-            return Self::outcome(created, None, false, None);
+            return Self::outcome(created, None, false);
         };
 
         // Check a confirmed masked handoff whose onset strictly post-dates `active`.
-        if let Some(hid) = handoff.filter(|id| id.0 > p.id.0) {
+        if let Some(hid) = handoff {
             let ref_hz = p.smoothed_hz.map_or(p.hz, f64::from);
             let same_continuous_slot = p.phase == PluckPhase::Locked
                 && p.slot == slot
@@ -416,7 +416,7 @@ impl Tracker {
                     }
                     self.active = Some(p);
                     self.challenger = None;
-                    return Self::outcome(p, p.smoothed_hz.map(f64::from), false, None);
+                    return Self::outcome(p, p.smoothed_hz.map(f64::from), false);
                 }
                 let renewed = Pluck {
                     id: hid,
@@ -431,7 +431,7 @@ impl Tracker {
                 };
                 self.active = Some(renewed);
                 self.challenger = None;
-                return Self::outcome(renewed, Some(hz), true, None);
+                return Self::outcome(renewed, Some(hz), true);
             }
             return self.stage_challenger(p, slot, hz, obs_hz, Some(hid), suppress_lock);
         }
@@ -506,7 +506,7 @@ impl Tracker {
                 }
             }
             self.active = Some(p);
-            return Self::outcome(p, out_hz, acquired, None);
+            return Self::outcome(p, out_hz, acquired);
         }
 
         // Discontinuous pitch (or manual mismatch): route to isolated challenger.
@@ -593,7 +593,7 @@ impl Tracker {
             };
             self.active = Some(promoted);
             self.challenger = None;
-            return Self::outcome(promoted, out_hz, acquired, None);
+            return Self::outcome(promoted, out_hz, acquired);
         }
         cand.hops = cand.hops.min(2);
         self.challenger = Some(cand);
@@ -620,12 +620,7 @@ impl Tracker {
         }
     }
 
-    fn outcome(
-        p: Pluck,
-        out_hz: Option<f64>,
-        acquired: bool,
-        wrong_string: Option<usize>,
-    ) -> StepOutcome {
+    fn outcome(p: Pluck, out_hz: Option<f64>, acquired: bool) -> StepOutcome {
         StepOutcome {
             id: p.id,
             origin: p.origin,
@@ -636,7 +631,7 @@ impl Tracker {
             settlement: p.settlement,
             acquired,
             challenger_active: false,
-            wrong_string,
+            wrong_string: None,
         }
     }
 
