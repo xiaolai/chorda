@@ -491,7 +491,7 @@ mod tests {
         };
         let e2_w_best = Note {
             index: 0,
-            hz: TARGETS[0],
+            hz: TARGETS[0] * 2.0_f64.powf(20.0 / 1200.0), // > 0.6% away so best.hz snap does not mask weighting
             score: 1.0,
             count: 3,
             amplitude: 0.12,
@@ -512,7 +512,10 @@ mod tests {
             .expect("weighted E2 must remain tracked");
         let w_cents = (w_out.hz / TARGETS[0]).log2() * 1200.0;
         // Weighted (1, 2, 1): 12/4 = 3.0¢; unweighted (1, 1, 1): 12/3 = 4.0¢.
-        assert!(w_cents < 3.4, "expected h.min(4/h) weighting ~3.0¢, got {w_cents:.2}¢");
+        assert!(
+            (w_cents - 3.0).abs() < 0.2,
+            "expected h.min(4/h) weighting ~3.0¢, got {w_cents:.2}¢"
+        );
     }
 
     #[test]
@@ -536,9 +539,14 @@ mod tests {
             count: 3,
             amplitude: 0.08,
         };
-        // Pick scrape shifts A2 down ~5% (> 1.2% tolerance) so note.count == 0,
-        // while A2's own f0 (104.5 Hz) is still strong and unrelated to D3 (146.8 Hz).
-        let scraped = [peak(104.5, 0.063), peak(210.0, 0.055), peak(316.0, 0.03)];
+        // Keep unrelated D3 residual ringing (so line 127 doesn't clear it),
+        // while a pick scrape shifts A2 down ~2.0% (inside ±3.2% family, outside 1.2% ref)
+        // so note.count == 0 even though A2's own partials remain audible.
+        let scraped = [
+            peak(TARGETS[1] * 0.98, 0.063),
+            peak(TARGETS[1] * 2.0 * 0.98, 0.055),
+            peak(TARGETS[2], 0.02),
+        ];
         let _ = s.follow(
             &scraped,
             &TARGETS,
