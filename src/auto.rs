@@ -108,6 +108,7 @@ impl<const N: usize> AutoTuner<N> {
         // Measure once against the current fret. On a ringing guitar a pair of
         // strings can resemble partials of a nonexistent lower fundamental.
         let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| hz);
+        let measure_prev = self.tracker.measure_hint();
         let fret = self.capo();
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
         // Keep `Sources` off during manual string selection (intentional #3934 scope).
@@ -117,7 +118,7 @@ impl<const N: usize> AutoTuner<N> {
                 hop.power,
                 hop.bin_hz,
                 &targets,
-                previous,
+                measure_prev,
                 (manual_string.is_none() && self.detected_capo().is_some())
                     .then_some(hop.noise_gate_rms),
             )

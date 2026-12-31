@@ -164,11 +164,15 @@ impl Sources {
                 a.masks[i] |= mask;
             }
             if a.frames == 4 {
-                // S2: Harmonic-family inhibition. If the winning candidate is a
-                // 2x..=4x integer multiple of another string whose fundamental is
-                // audible, rising (a.votes[low] > 0 or h=1 rising), and louder than
-                // the candidate's h=1, redirect the vote to that lower root rather
-                // than falling through to an unrelated weak string (e.g. E4->A2, B3->E2).
+                // S2: Harmonic-family inhibition. Redirect a winning 2x..=4x
+                // candidate back to its lower root only when:
+                //   (a) the lower fundamental itself is rising (and louder if cand has h=3), or
+                //   (b) cand carries h=3 (riding the lower string's overtone series),
+                //       the lower h=1 dominates cand's h=1, and either the lower string
+                //       has competitive growth (>= 50% of cand) on strictly lower partials
+                //       (h < mult) or total level did not surge above the ringing envelope.
+                // This blocks 3*E2≈B3 / 3*A2≈E4 self-theft without hijacking a real
+                // louder B3/E4 attack over decaying E2.
                 let harmonic_alias_root = |cand: usize| -> Option<usize> {
                     targets.iter().enumerate().find_map(|(low, &low_t)| {
                         if low == cand {
@@ -181,11 +185,21 @@ impl Sources {
                         }
                         let low_h1 = families[low][0];
                         let cand_h1 = families[cand][0];
-                        let low_attacking = low_h1.amp > gate
-                            && (a.votes[low] > 0.0 || low_h1.rise > contrast || a.masks[low] & 1 != 0);
+                        if low_h1.amp <= gate {
+                            return None;
+                        }
                         let cand_has_h3 =
                             a.masks[cand] & 0b0100 != 0 && families[cand][2].amp > gate;
-                        (low_attacking && (!cand_has_h3 || low_h1.amp >= cand_h1.amp)).then_some(low)
+                        let low_h1_rising = low_h1.rise > contrast || a.masks[low] & 1 != 0;
+                        let lower_mask = (1u8 << (mult as u8 - 1)) - 1;
+                        let low_overtone_theft = cand_has_h3
+                            && low_h1.amp >= cand_h1.amp
+                            && ((a.votes[low] >= a.votes[cand] * 0.5
+                                && a.masks[low] & lower_mask != 0)
+                                || (a.level < self.level * 0.85 && a.votes[low] > 0.0));
+                        let direct_alias =
+                            low_h1_rising && (!cand_has_h3 || low_h1.amp >= cand_h1.amp);
+                        (direct_alias || low_overtone_theft).then_some(low)
                     })
                 };
                 let (top_i, top_score) = a
@@ -555,5 +569,44 @@ mod tests {
             &best_a2,
         );
         assert!(!s.is_tail(1), "A2 must not self-blacklist during a pick scrape");
+    }
+
+    #[test]
+    fn s2_does_not_hijack_louder_new_b3_over_decaying_e2() {
+        let mut s = Sources::default();
+        let e2 = TARGETS[0];
+        let b3 = TARGETS[4];
+        let best_e2 = Note {
+            index: 0,
+            hz: e2,
+            score: 1.0,
+            count: 3,
+            amplitude: 0.09,
+        };
+        let best_b3 = Note {
+            index: 4,
+            hz: b3,
+            score: 1.0,
+            count: 2,
+            amplitude: 0.07,
+        };
+        // Prime envelope with ringing E2 (no B3).
+        for t in 1..=10 {
+            let ringing = [peak(e2, 0.08), peak(e2 * 2.0, 0.04), peak(e2 * 3.0, 0.015)];
+            s.follow(&ringing, &TARGETS, 0.004, (PluckId(t), Some((0, e2))), &best_e2);
+        }
+        // New louder B3 attack (h=1=3*E2, h=4=4*B3; no B3 h=3) while E2 h=1 decays
+        // and E2 h=2 bumps only slightly (mirrors harley 0->4 -6dB).
+        for t in 11..=16 {
+            let mix = [
+                peak(e2, 0.06),
+                peak(e2 * 2.0, 0.07),
+                peak(b3, 0.055),
+                peak(b3 * 4.0, 0.08),
+            ];
+            s.follow(&mix, &TARGETS, 0.004, (PluckId(t), Some((0, e2))), &best_b3);
+        }
+        assert_eq!(s.owner(), Some(4), "genuine new B3 attack must not be redirected to E2");
+        assert!(!s.is_tail(4), "new B3 must not be marked residual");
     }
 }

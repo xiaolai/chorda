@@ -258,12 +258,23 @@ impl Tracker {
         Some((p.slot?, p.smoothed_hz?))
     }
 
+    /// Continuity hint for `measure()`: drop the prior lock's spectral bias
+    /// once an isolated `challenger` persists for 2+ consecutive hops, without
+    /// mutating or clearing `active` (a 1-hop transient keeps continuity).
+    fn measure_hint(&self) -> f64 {
+        if self.challenger.is_some_and(|c| c.hops >= 2) {
+            0.0
+        } else {
+            self.locked_pair().map_or(0.0, |(_, hz)| hz)
+        }
+    }
+
     /// The host identifies speaker leakage at the measured Hz. Rejected
     /// frames never contribute to the three-hop acquisition counter.
     pub fn process(&mut self, hop: Hop<'_>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
         let manual_string = hop.manual;
         self.begin(manual_string);
-        let previous_hz = self.locked_pair().map_or(0.0, |(_, hz)| hz);
+        let previous_hz = self.measure_hint();
         let measurement = self.measure(
             hop.power,
             hop.bin_hz,
@@ -1174,5 +1185,38 @@ mod tests {
         assert_eq!(o.wrong_string, Some(2));
         assert!(tracker.active().is_none());
         assert!(tracker.challenger().is_none());
+    }
+
+    #[test]
+    fn inv_measure_hint_keeps_bias_on_1_hop_and_drops_on_2_hops() {
+        let mut t = Tracker::new(0.001);
+        for _ in 0..3 {
+            t.begin(None);
+            let _ = t.advance(Some(0), 82.4, 82.4, false, false);
+        }
+        let locked_id = t.active.unwrap().id;
+        assert!((t.measure_hint() - 82.4).abs() < 1e-6);
+
+        // 1-hop transient challenger: active untouched, measure_hint retains bias.
+        t.begin(None);
+        let o1 = t.advance(Some(5), 329.6, 329.6, false, false);
+        assert!(o1.challenger_active);
+        assert_eq!(t.active.unwrap().id, locked_id);
+        assert!((t.measure_hint() - 82.4).abs() < 1e-6);
+
+        // 2-hop persistent challenger: active still untouched, measure_hint drops to 0.0.
+        t.begin(None);
+        let o2 = t.advance(Some(5), 329.6, 329.6, false, false);
+        assert!(o2.challenger_active);
+        assert_eq!(t.active.unwrap().id, locked_id);
+        assert_eq!(t.measure_hint(), 0.0);
+
+        // Recovering to active drops challenger and restores hint without remint.
+        t.begin(None);
+        let o3 = t.advance(Some(0), 82.4, 82.4, false, false);
+        assert!(!o3.challenger_active);
+        assert_eq!(t.active.unwrap().id, locked_id);
+        assert!(t.challenger.is_none());
+        assert!((t.measure_hint() - 82.4).abs() < 1e-6);
     }
 }
