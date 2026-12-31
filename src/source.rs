@@ -317,9 +317,22 @@ impl Sources {
             note.amplitude = note.amplitude.max(p.amp);
         }
         if note.count == 0 {
-            // Losing every owned partial is a release, not permission to
-            // reconstruct the same string from the other strings' tails.
-            if self.residual != 0 && voice.frames >= 20 {
+            // B3 (S3): Never self-blacklist a still-sounding string when ANY audible
+            // partial (not just h=1, which may dip briefly during a pick scrape)
+            // is unexplained as an integer harmonic of another residual tail.
+            let unexplained_partial = families[index].iter().enumerate().any(|(j, q)| {
+                let h = (j + 1) as f64;
+                let pq = q.hz * h;
+                q.amp > gate
+                    && !targets.iter().enumerate().any(|(slot, &t)| {
+                        let ratio = pq / t;
+                        slot != index
+                            && residual & (1 << slot) != 0
+                            && ratio >= 0.968
+                            && (ratio / ratio.round() - 1.).abs() < 0.032
+                    })
+            });
+            if self.residual != 0 && voice.frames >= 20 && !unexplained_partial {
                 self.residual |= 1 << index;
             }
             self.voice = None;
@@ -521,5 +534,47 @@ mod tests {
         }
         assert_eq!(s2.owner(), Some(4), "genuine new B3 must not be redirected to E2");
         assert!(!s2.is_tail(4), "new B3 must not be marked residual");
+    }
+
+    #[test]
+    fn b3_pick_scrape_on_a2_with_unrelated_residual_does_not_self_blacklist() {
+        let mut s = Sources {
+            residual: 1 << 2, // unrelated D3 residual
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 1, // A2
+                mask: 0b0111,
+                hz: TARGETS[1],
+                frames: 25,
+                masked: false,
+            }),
+            ..Default::default()
+        };
+        let best_a2 = Note {
+            index: 1,
+            hz: TARGETS[1],
+            score: 1.0,
+            count: 3,
+            amplitude: 0.08,
+        };
+        // Keep unrelated D3 residual ringing while a pick scrape shifts A2 down ~2.0%
+        // (inside ±3.2% family, outside ±1.2% ref) so note.count == 0 even though A2's
+        // own partials remain audible and unexplained by D3.
+        let scraped = [
+            peak(TARGETS[1] * 0.98, 0.063),
+            peak(TARGETS[1] * 2.0 * 0.98, 0.055),
+            peak(TARGETS[2], 0.02),
+        ];
+        let _ = s.follow(
+            &scraped,
+            &TARGETS,
+            0.004,
+            (PluckId(30), Some((1, TARGETS[1] as f32))),
+            &best_a2,
+        );
+        assert!(
+            !s.is_tail(1),
+            "A2 must not self-blacklist during a pick scrape"
+        );
     }
 }
