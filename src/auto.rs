@@ -107,8 +107,7 @@ impl<const N: usize> AutoTuner<N> {
         const SETTLED: u8 = 10;
         // Measure once against the current fret. On a ringing guitar a pair of
         // strings can resemble partials of a nonexistent lower fundamental.
-        let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| hz);
-        let measure_prev = self.tracker.measure_hint();
+        let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
         let fret = self.capo();
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
         // Keep `Sources` off during manual string selection (intentional #3934 scope).
@@ -118,7 +117,7 @@ impl<const N: usize> AutoTuner<N> {
                 hop.power,
                 hop.bin_hz,
                 &targets,
-                measure_prev,
+                previous,
                 (manual_string.is_none() && self.detected_capo().is_some())
                     .then_some(hop.noise_gate_rms),
             )
@@ -155,7 +154,7 @@ impl<const N: usize> AutoTuner<N> {
                 (p.primary / upper - 1.).abs() < 0.012 && !p.supports_lower(hz, upper)
             }) && (previous / upper - 1.).abs() < 0.012
         };
-        let note = note.filter(|n| {
+        let mut note = note.filter(|n| {
             let continuing = ringing.is_some_and(|p| (n.hz / p - 1.).abs() < 0.012)
                 && last
                     .as_ref()
@@ -190,21 +189,22 @@ impl<const N: usize> AutoTuner<N> {
                 hz
             }
         });
-        // S1: keep Sources' clean h.min(4.0 / h) residual-filtered pitch intact
-        // rather than blending/overwriting `n.hz` with raw `hz` (which may carry
-        // ringing residual peaks such as B3 at 3 * E2).
-        if let Some(n) = note.as_ref() {
+        // Once the string is identified, fuse agreeing estimates before
+        // smoothing. Keep the raw peak separate for independent capo votes.
+        // (Stage 4B-1 exact AD baseline; S1 ablated separately in Stage 4B-2 B1.)
+        if let Some(n) = note.as_mut() {
             if self.tracker.sources.owner() == Some(n.index)
-                && self.tracker.sources.masked_age().is_some()
-                && Self::offset(n.hz, self.survey.base[n.index] * scale).is_some()
+                && Self::offset(hz, self.survey.base[n.index] * scale).is_some()
             {
-                hz = n.hz;
+                if (n.hz / hz - 1.).abs() < 0.012 {
+                    hz = (n.hz + hz) * 0.5;
+                }
+                n.hz = hz;
             }
         }
-        // Select ONE (slot, step_hz, suppress_lock) for this hop before advancing
-        // the single live `Pluck`. No detached `track` vs `confirm` split.
+        // Select target matching AD's exact gating & pre-capo provisional slot persistence.
         let applied_targets: [f64; N] = std::array::from_fn(|i| hop.targets_hz[i] * scale);
-        let (slot, step_hz, suppress_lock) = self.select_target(
+        let (slot, step_hz, suppress_lock, gate_kind) = self.select_target(
             &applied_targets,
             note.as_ref(),
             hz,
@@ -213,15 +213,10 @@ impl<const N: usize> AutoTuner<N> {
             hop.bin_hz,
             manual_string,
             last.is_some(),
+            prior.and_then(|p| p.slot),
         );
         let voting = self.tracker.sources.voting();
-        let mut outcome = self.tracker.advance(
-            slot,
-            step_hz,
-            hz,
-            suppress_lock,
-            self.survey.confirmed.is_none(),
-        );
+        let mut outcome = self.tracker.advance(slot, step_hz, hz, suppress_lock);
         let direct =
             outcome.origin == crate::PluckOrigin::Direct && self.tracker.sources.owner().is_none();
         if let Some(target) = outcome.wrong_string {
@@ -230,7 +225,8 @@ impl<const N: usize> AutoTuner<N> {
         }
         // Monotonic settlement via `held >= SETTLED` (never `== SETTLED`) so a
         // transient `Sources` voting window can never permanently drop history writes.
-        // Never run observe/refine/retune on an isolated challenger hop.
+        // Retune fires ONLY on `direct && settled && held == SETTLED` after a >=1%
+        // pitch turn reset `held` (never on passive decay).
         if !voting && !outcome.challenger_active && manual_string.is_none() {
             if outcome.held >= SETTLED && !outcome.settlement.is_settled() {
                 if let Some(tick) = self
@@ -240,31 +236,43 @@ impl<const N: usize> AutoTuner<N> {
                     self.tracker.record_settlement(outcome.id, tick, outcome.slot);
                     outcome.settlement.mark_settled(tick, outcome.slot);
                 }
-            } else if outcome.settlement.is_settled() {
-                if self.survey.refine_by_id(outcome.id, hz) {
-                    self.tracker.record_refinement(outcome.id, false);
-                    outcome.settlement.mark_refined(false);
-                } else if direct && self.survey.retune_by_id(outcome.id, hz) {
+            } else if direct && outcome.held == SETTLED && outcome.settlement.is_settled() {
+                if self.survey.retune_by_id(outcome.id, hz) {
                     self.tracker.record_refinement(outcome.id, true);
                     outcome.settlement.mark_refined(true);
                 }
+            } else if outcome.settlement.is_settled() && self.survey.refine_by_id(outcome.id, hz) {
+                self.tracker.record_refinement(outcome.id, false);
+                outcome.settlement.mark_refined(false);
             }
         }
         self.pitch = Some(observation);
         if self.capo() != fret {
-            // Capo confirmation remapped targets: reattribute `active.slot` in place
-            // without reminting `PluckId` or rolling back settlement.
+            // A remapped target ends the live lock, not the pluck identity or
+            // monotonic settlement receipt.
+            self.tracker.reattribute_active(outcome.id, None);
+            self.tracker.clear_live_lock(true);
             self.tracker.sources = Default::default();
-            let mapped = if outcome.settlement.is_settled() {
-                self.survey.slot_for_id(outcome.id)
-            } else {
-                None
-            };
-            self.tracker.reattribute_active(outcome.id, mapped);
-            outcome.slot = mapped;
-            outcome.settlement.reattribute_slot(mapped);
-        } else if !outcome.challenger_active && outcome.settlement.is_settled() {
+            return Decision::Identifying;
+        }
+        if !outcome.challenger_active && outcome.settlement.is_settled() {
             self.survey.reattribute_by_id(outcome.id, outcome.slot);
+        }
+        match gate_kind {
+            GateKind::ForeignOrDisputed => {
+                self.tracker.sources.interrupt();
+                self.tracker.clear_live_lock(false);
+                return Decision::Identifying;
+            }
+            GateKind::AttackWait => {
+                self.tracker.clear_live_lock(true);
+                return Decision::Identifying;
+            }
+            GateKind::TooFar => {
+                self.tracker.clear_live_lock(slot.is_some());
+                return Decision::Identifying;
+            }
+            GateKind::Normal => {}
         }
         let new_scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
         for t in &mut hop.targets_hz {
@@ -291,7 +299,20 @@ impl<const N: usize> AutoTuner<N> {
         bin_hz: f64,
         manual_string: Option<usize>,
         sustaining: bool,
-    ) -> (Option<usize>, f64, bool) {
+        prior_slot: Option<usize>,
+    ) -> (Option<usize>, f64, bool, GateKind) {
+        // Before we know the transposition, slots are provisional.
+        // An alias switching rank cannot displace a compatible assignment
+        // on a still-continuous trajectory.
+        if self.survey.confirmed.is_none() && manual_string.is_none() {
+            if let Some(slot) = prior_slot {
+                if note.as_ref().is_none_or(|n| n.index != slot)
+                    && 1200. * (hz / targets[slot]).log2().abs() <= 260.
+                {
+                    return (Some(slot), hz, false, GateKind::Normal);
+                }
+            }
+        }
         if let Some(note) = note {
             // Don't acquire a lower subharmonic just because it fits an
             // open target. An existing lock can survive a stronger overtone.
@@ -309,7 +330,7 @@ impl<const N: usize> AutoTuner<N> {
                         && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
                         && Self::offset(note.hz, targets[slot]).is_some())
                 {
-                    return (Some(slot), note.hz, false);
+                    return (Some(slot), note.hz, false, GateKind::Normal);
                 }
             }
         }
@@ -318,8 +339,7 @@ impl<const N: usize> AutoTuner<N> {
         if manual_string.is_none() && self.survey.confirmed.is_some() {
             let foreign = !targets.iter().any(|&t| Self::offset(hz, t).is_some());
             if self.survey.disputed.is_some() || foreign {
-                self.tracker.sources.interrupt();
-                return (None, hz, true);
+                return (None, hz, true, GateKind::ForeignOrDisputed);
             }
         }
         // Ignore short attack resonances before the normal three-hop lock.
@@ -328,6 +348,9 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             4
         };
+        if self.attack > 0 {
+            return (None, hz, true, GateKind::AttackWait);
+        }
         let mut nearest = 0;
         let mut distance = f64::INFINITY;
         for (i, target) in targets.iter().enumerate() {
@@ -338,10 +361,18 @@ impl<const N: usize> AutoTuner<N> {
             }
         }
         if distance > 260.0 {
-            return (None, hz, true);
+            return (None, hz, true, GateKind::TooFar);
         }
-        (Some(nearest), hz, self.attack > 0)
+        (Some(nearest), hz, false, GateKind::Normal)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateKind {
+    Normal,
+    ForeignOrDisputed,
+    AttackWait,
+    TooFar,
 }
 
 #[cfg(test)]
@@ -793,7 +824,7 @@ mod tests {
         assert_eq!(p.held, 9);
         assert!(!p.settlement.is_settled());
         // Simulate hop 10 arriving while `voting == true`: skip commit, held becomes 10.
-        let out = tuner.tracker.advance(Some(5), e4_sharp, e4_sharp, false, false);
+        let out = tuner.tracker.advance(Some(5), e4_sharp, e4_sharp, false);
         assert_eq!(out.held, 10);
         assert!(!out.settlement.is_settled());
         // Hop 11 arrives with `!voting`: MUST commit once even though held == 11 > 10.
@@ -835,7 +866,7 @@ mod tests {
         assert_eq!(tuner.detected_capo(), Some(0));
         let e4 = targets[5] * 2.0_f64.powf(30.0 / 1200.0);
         feed(&mut tuner, base, [e4; 9], None, false);
-        let out = tuner.tracker.advance(Some(5), e4, e4, false, false);
+        let out = tuner.tracker.advance(Some(5), e4, e4, false);
         assert_eq!(out.held, 10);
         assert!(!out.settlement.is_settled());
         let active_id = out.id;

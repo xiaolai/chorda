@@ -162,7 +162,8 @@ pub(crate) struct Pluck {
     /// raw alias (`|hz / self.hz - 1| >= 0.012`).
     pub(crate) hz: f64,
     /// Published smoothed frequency once `phase == PluckPhase::Locked`.
-    pub(crate) smoothed_hz: Option<f64>,
+    /// Stored at `f32` precision to match published frames on the next hop.
+    pub(crate) smoothed_hz: Option<f32>,
     /// Consecutive hops of compatible evidence (`held >= SETTLED` triggers settlement).
     pub(crate) held: u8,
     /// Last unconditioned/resolved observation Hz used for Survey settlement stability.
@@ -250,7 +251,7 @@ impl Tracker {
         self.measurement = None;
     }
 
-    fn locked_pair(&self) -> Option<(usize, f64)> {
+    fn locked_pair(&self) -> Option<(usize, f32)> {
         let p = self.active?;
         if p.phase != PluckPhase::Locked {
             return None;
@@ -258,14 +259,15 @@ impl Tracker {
         Some((p.slot?, p.smoothed_hz?))
     }
 
-    /// Continuity hint for `measure()`: drop the prior lock's spectral bias
-    /// once an isolated `challenger` persists for 2+ consecutive hops, without
-    /// mutating or clearing `active` (a 1-hop transient keeps continuity).
-    fn measure_hint(&self) -> f64 {
-        if self.challenger.is_some_and(|c| c.hops >= 2) {
-            0.0
-        } else {
-            self.locked_pair().map_or(0.0, |(_, hz)| hz)
+    /// Clear the live lock (`Acquiring { hops: 0 }`, `smoothed_hz = None`)
+    /// without reminting `PluckId`, clearing `active`, or rolling back `Settlement`.
+    fn clear_live_lock(&mut self, clear_challenger: bool) {
+        if let Some(p) = &mut self.active {
+            p.phase = PluckPhase::Acquiring { hops: 0 };
+            p.smoothed_hz = None;
+        }
+        if clear_challenger {
+            self.challenger = None;
         }
     }
 
@@ -274,7 +276,7 @@ impl Tracker {
     pub fn process(&mut self, hop: Hop<'_>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
         let manual_string = hop.manual;
         self.begin(manual_string);
-        let previous_hz = self.measure_hint();
+        let previous_hz = self.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
         let measurement = self.measure(
             hop.power,
             hop.bin_hz,
@@ -301,7 +303,7 @@ impl Tracker {
             harmonics: note.count,
             score: note.score as f32,
         });
-        let outcome = self.advance(Some(note.index), note.hz, note.hz, false, false);
+        let outcome = self.advance(Some(note.index), note.hz, note.hz, false);
         self.project_decision(outcome, &hop.targets_hz, hop.tolerance_cents, false)
     }
 
@@ -354,7 +356,6 @@ impl Tracker {
         hz: f64,
         obs_hz: f64,
         suppress_lock: bool,
-        check_obs_jump: bool,
     ) -> StepOutcome {
         let manual_string = self.manual_string;
         let handoff = slot
@@ -369,7 +370,9 @@ impl Tracker {
             let created = Pluck {
                 id,
                 origin,
-                phase: PluckPhase::Acquiring { hops: 1 },
+                phase: PluckPhase::Acquiring {
+                    hops: u8::from(!suppress_lock),
+                },
                 slot,
                 hz,
                 smoothed_hz: None,
@@ -379,14 +382,16 @@ impl Tracker {
             };
             self.active = Some(created);
             self.challenger = None;
-            return Self::outcome(created, false, None);
+            return Self::outcome(created, None, false, None);
         };
 
         // Check a confirmed masked handoff whose onset strictly post-dates `active`.
         if let Some(hid) = handoff.filter(|id| id.0 > p.id.0) {
+            let ref_hz = p.smoothed_hz.map_or(p.hz, f64::from);
             let same_continuous_slot = p.phase == PluckPhase::Locked
                 && p.slot == slot
                 && slot.is_some()
+                && (hz / ref_hz - 1.0).abs() < 0.012
                 && (hz / p.hz - 1.0).abs() < 0.012;
             if same_continuous_slot && !suppress_lock {
                 if let Some(target) = manual_string {
@@ -396,21 +401,21 @@ impl Tracker {
                         return Self::wrong_outcome(p, target);
                     }
                 }
-                // If `p` is already settled (a genuine same-string re-pick), renew
-                // PluckId & settlement immediately with zero blanking. If `p` is still
-                // Unsettled and Direct, this SourceHandoff is the delayed confirmation
-                // of the same attack — upgrade origin without resetting `held`.
                 if p.origin == PluckOrigin::Direct && !p.settlement.is_settled() {
                     let prev_obs_hz = p.obs_hz;
                     p.origin = PluckOrigin::SourceHandoff;
                     p.hz = hz;
                     p.obs_hz = obs_hz;
-                    if manual_string.is_none() && (obs_hz / prev_obs_hz - 1.0).abs() < 0.01 {
-                        p.held = p.held.saturating_add(1);
+                    if manual_string.is_none() {
+                        if (obs_hz / prev_obs_hz - 1.0).abs() < 0.01 {
+                            p.held = p.held.saturating_add(1);
+                        } else {
+                            p.held = 1;
+                        }
                     }
                     self.active = Some(p);
                     self.challenger = None;
-                    return Self::outcome(p, false, None);
+                    return Self::outcome(p, p.smoothed_hz.map(f64::from), false, None);
                 }
                 let renewed = Pluck {
                     id: hid,
@@ -418,25 +423,24 @@ impl Tracker {
                     phase: PluckPhase::Locked,
                     slot,
                     hz,
-                    smoothed_hz: Some(hz),
+                    smoothed_hz: Some(hz as f32),
                     held: u8::from(manual_string.is_none()),
                     obs_hz,
                     settlement: Settlement::Unsettled,
                 };
                 self.active = Some(renewed);
                 self.challenger = None;
-                return Self::outcome(renewed, true, None);
+                return Self::outcome(renewed, Some(hz), true, None);
             }
             return self.stage_challenger(p, slot, hz, obs_hz, Some(hid), suppress_lock);
         }
 
-        let delta = (hz / p.hz - 1.0).abs();
-        let obs_jump = check_obs_jump
-            && (obs_hz / p.obs_hz - 1.0).abs() >= 0.012
-            && (hz / obs_hz - 1.0).abs() >= 0.012;
+        let ref_hz = p.smoothed_hz.map_or(p.hz, f64::from);
+        let delta = (hz / ref_hz - 1.0).abs();
+        let raw_delta = (hz / p.hz - 1.0).abs();
         let manual_retarget =
             manual_string.is_some_and(|target| slot != p.slot && slot != Some(target));
-        if delta < 0.012 && !obs_jump && !manual_retarget {
+        if delta < 0.012 && raw_delta < 0.012 && !manual_retarget {
             // Continuous pitch trajectory: drop any transient challenger and keep `active.id`.
             self.challenger = None;
             let prev_obs_hz = p.obs_hz;
@@ -446,49 +450,59 @@ impl Tracker {
             if manual_string.is_none() {
                 if (obs_hz / prev_obs_hz - 1.0).abs() < 0.01 {
                     p.held = p.held.saturating_add(1);
-                } else if !p.settlement.is_settled() {
-                    // Require 10 consecutive hops of <1% observation stability before settling.
+                } else {
+                    // Restart 10-hop stability count on >=1% pitch move without
+                    // rolling back monotonic `Settlement`.
                     p.held = 1;
                 }
             }
             let mut acquired = false;
-            match p.phase {
-                PluckPhase::Acquiring { hops } => {
-                    let next_hops = hops.saturating_add(1);
-                    if next_hops >= 3 && (!suppress_lock || slot.is_none()) {
-                        if let Some(target) = manual_string {
-                            if slot != Some(target) {
-                                self.active = None;
-                                self.challenger = None;
-                                return Self::wrong_outcome(p, target);
+            let mut out_hz = None;
+            if suppress_lock {
+                p.phase = PluckPhase::Acquiring { hops: 0 };
+                p.smoothed_hz = None;
+            } else {
+                match p.phase {
+                    PluckPhase::Acquiring { hops } => {
+                        let next_hops = hops.saturating_add(1);
+                        if next_hops >= 3 {
+                            if let Some(target) = manual_string {
+                                if slot != Some(target) {
+                                    self.active = None;
+                                    self.challenger = None;
+                                    return Self::wrong_outcome(p, target);
+                                }
                             }
-                        }
-                        p.phase = PluckPhase::Locked;
-                        p.smoothed_hz = Some(hz);
-                        acquired = true;
-                    } else {
-                        p.phase = PluckPhase::Acquiring {
-                            hops: next_hops.min(2),
-                        };
-                    }
-                }
-                PluckPhase::Locked => {
-                    let smoothed = match p.smoothed_hz {
-                        Some(prev) => {
-                            let alpha = if (hz / prev - 1.0).abs() > 0.004 {
-                                0.55
-                            } else {
-                                0.18
+                            p.phase = PluckPhase::Locked;
+                            p.smoothed_hz = Some(hz as f32);
+                            out_hz = Some(hz);
+                            acquired = true;
+                        } else {
+                            p.phase = PluckPhase::Acquiring {
+                                hops: next_hops.min(2),
                             };
-                            prev + alpha * (hz - prev)
                         }
-                        None => hz,
-                    };
-                    p.smoothed_hz = Some(smoothed);
+                    }
+                    PluckPhase::Locked => {
+                        let smoothed = match p.smoothed_hz {
+                            Some(prev) => {
+                                let prev = f64::from(prev);
+                                let alpha = if (hz / prev - 1.0).abs() > 0.004 {
+                                    0.55
+                                } else {
+                                    0.18
+                                };
+                                prev + alpha * (hz - prev)
+                            }
+                            None => hz,
+                        };
+                        p.smoothed_hz = Some(smoothed as f32);
+                        out_hz = Some(smoothed);
+                    }
                 }
             }
             self.active = Some(p);
-            return Self::outcome(p, acquired, None);
+            return Self::outcome(p, out_hz, acquired, None);
         }
 
         // Discontinuous pitch (or manual mismatch): route to isolated challenger.
@@ -507,9 +521,6 @@ impl Tracker {
     ) -> StepOutcome {
         let mut cand = match self.challenger {
             Some(mut c) if c.slot == slot && (hz / c.hz - 1.0).abs() < 0.012 => {
-                // Keep onset stable during acquisition. If a masked handoff
-                // confirms an earlier attack onset for this same direct candidate,
-                // upgrade its onset/origin without resetting the hop count.
                 if let Some(hid) = handoff {
                     if c.origin == PluckOrigin::Direct && hid.0 > active.id.0 {
                         c.onset = hid;
@@ -541,8 +552,9 @@ impl Tracker {
             },
         };
         // Promote at 3 hops even when `slot` is `None` (foreign capo candidate)
-        // so `active.held` advances to SETTLED and triggers a Survey vote;
-        // `project_decision` keeps `slot == None` projected as `Identifying`.
+        // so `active.held` advances to SETTLED and triggers a Survey vote, while
+        // keeping `phase = Acquiring { hops: 0 }` and `smoothed_hz = None` when
+        // `suppress_lock` is true.
         if cand.hops >= 3 && (!suppress_lock || cand.slot.is_none()) {
             if let Some(target) = self.manual_string {
                 if cand.slot != Some(target) {
@@ -551,13 +563,18 @@ impl Tracker {
                     return Self::wrong_outcome(active, target);
                 }
             }
+            let (phase, smoothed_hz, out_hz, acquired) = if suppress_lock {
+                (PluckPhase::Acquiring { hops: 0 }, None, None, false)
+            } else {
+                (PluckPhase::Locked, Some(cand.hz as f32), Some(cand.hz), true)
+            };
             let promoted = Pluck {
                 id: cand.onset,
                 origin: cand.origin,
-                phase: PluckPhase::Locked,
+                phase,
                 slot: cand.slot,
                 hz: cand.hz,
-                smoothed_hz: Some(cand.hz),
+                smoothed_hz,
                 held: if self.manual_string.is_none() {
                     if (obs_hz / cand.hz - 1.0).abs() < 0.01 {
                         cand.hops
@@ -572,18 +589,16 @@ impl Tracker {
             };
             self.active = Some(promoted);
             self.challenger = None;
-            return Self::outcome(promoted, true, None);
+            return Self::outcome(promoted, out_hz, acquired, None);
         }
         cand.hops = cand.hops.min(2);
         self.challenger = Some(cand);
-        // Active remains untouched; return a suppressed outcome so callers
-        // emit `Identifying` without modifying `active` or advancing settlement.
         StepOutcome {
             id: active.id,
             origin: active.origin,
             phase: PluckPhase::Acquiring { hops: cand.hops },
             slot: active.slot,
-            smoothed_hz: active.smoothed_hz,
+            smoothed_hz: active.smoothed_hz.map(f64::from),
             held: active.held,
             settlement: active.settlement,
             acquired: false,
@@ -592,13 +607,18 @@ impl Tracker {
         }
     }
 
-    fn outcome(p: Pluck, acquired: bool, wrong_string: Option<usize>) -> StepOutcome {
+    fn outcome(
+        p: Pluck,
+        out_hz: Option<f64>,
+        acquired: bool,
+        wrong_string: Option<usize>,
+    ) -> StepOutcome {
         StepOutcome {
             id: p.id,
             origin: p.origin,
             phase: p.phase,
             slot: p.slot,
-            smoothed_hz: p.smoothed_hz,
+            smoothed_hz: out_hz,
             held: p.held,
             settlement: p.settlement,
             acquired,
@@ -1060,7 +1080,7 @@ mod tests {
         let targets = [82.4, 110.0, 146.8, 196.0, 246.9, 329.6];
         for _ in 0..5 {
             tracker.begin(None);
-            tracker.advance(Some(2), 146.8, 146.8, false, false);
+            tracker.advance(Some(2), 146.8, 146.8, false);
         }
         let a = tracker.active().unwrap();
         assert_eq!(a.phase, PluckPhase::Locked);
@@ -1071,7 +1091,7 @@ mod tests {
         // 1-hop and 2-hop competitor B in isolated challenger leaves active untouched.
         for expected_hops in 1..=2 {
             tracker.begin(None);
-            let out = tracker.advance(Some(0), 82.4, 82.4, false, false);
+            let out = tracker.advance(Some(0), 82.4, 82.4, false);
             assert_eq!(out.phase, PluckPhase::Acquiring { hops: expected_hops });
             assert_eq!(tracker.active().unwrap().id, a.id);
             assert_eq!(tracker.active().unwrap().held, a.held);
@@ -1082,7 +1102,7 @@ mod tests {
 
         // Next hop returns to A (within 1.2%): drops challenger, keeps A's ID, held, settlement!
         tracker.begin(None);
-        let out = tracker.advance(Some(2), 146.9, 146.9, false, false);
+        let out = tracker.advance(Some(2), 146.9, 146.9, false);
         assert_eq!(out.id, a.id);
         assert_eq!(out.phase, PluckPhase::Locked);
         assert_eq!(out.held, a.held + 1);
@@ -1098,14 +1118,14 @@ mod tests {
         let mut tracker = Tracker::new(0.0012);
         for _ in 0..4 {
             tracker.begin(None);
-            tracker.advance(Some(2), 146.8, 146.8, false, false);
+            tracker.advance(Some(2), 146.8, 146.8, false);
         }
         let orig = tracker.active().unwrap();
         tracker.record_settlement(orig.id, 4, Some(2));
 
         // Continuous pitch (< 1.2%) with changed slot reattributes in place, NO remint.
         tracker.begin(None);
-        let out = tracker.advance(Some(3), 147.2, 147.2, false, false);
+        let out = tracker.advance(Some(3), 147.2, 147.2, false);
         assert_eq!(out.id, orig.id);
         assert_eq!(out.slot, Some(3));
         assert!(out.settlement.is_settled());
@@ -1113,7 +1133,7 @@ mod tests {
 
         // Discontinuous raw alias (D3 -> E2, 43%) cannot overwrite active.hz.
         tracker.begin(None);
-        let out = tracker.advance(Some(2), 82.4, 82.4, false, false);
+        let out = tracker.advance(Some(2), 82.4, 82.4, false);
         assert_eq!(out.phase, PluckPhase::Acquiring { hops: 1 });
         assert_eq!(tracker.active().unwrap().id, orig.id);
         assert_eq!(tracker.active().unwrap().hz, 147.2);
@@ -1121,11 +1141,11 @@ mod tests {
 
         // 3 consecutive hops of E2 promote challenger with new strictly larger PluckId and held=3.
         tracker.begin(None);
-        tracker.advance(Some(0), 82.4, 82.4, false, false);
+        tracker.advance(Some(0), 82.4, 82.4, false);
         tracker.begin(None);
-        tracker.advance(Some(0), 82.4, 82.4, false, false);
+        tracker.advance(Some(0), 82.4, 82.4, false);
         tracker.begin(None);
-        let promoted = tracker.advance(Some(0), 82.4, 82.4, false, false);
+        let promoted = tracker.advance(Some(0), 82.4, 82.4, false);
         assert!(promoted.id > orig.id);
         assert_eq!(promoted.phase, PluckPhase::Locked);
         assert_eq!(promoted.slot, Some(0));
@@ -1170,53 +1190,20 @@ mod tests {
         tracker.begin(Some(2));
         for _ in 0..3 {
             tracker.begin(Some(2));
-            tracker.advance(Some(2), 146.8, 146.8, false, false);
+            tracker.advance(Some(2), 146.8, 146.8, false);
         }
         assert!(tracker.active().is_some());
         for _ in 0..2 {
             tracker.begin(Some(2));
-            let o = tracker.advance(Some(0), 82.4, 82.4, false, false);
+            let o = tracker.advance(Some(0), 82.4, 82.4, false);
             assert_eq!(o.wrong_string, None);
             assert!(tracker.active().is_some());
             assert!(tracker.challenger().is_some());
         }
         tracker.begin(Some(2));
-        let o = tracker.advance(Some(0), 82.4, 82.4, false, false);
+        let o = tracker.advance(Some(0), 82.4, 82.4, false);
         assert_eq!(o.wrong_string, Some(2));
         assert!(tracker.active().is_none());
         assert!(tracker.challenger().is_none());
-    }
-
-    #[test]
-    fn inv_measure_hint_keeps_bias_on_1_hop_and_drops_on_2_hops() {
-        let mut t = Tracker::new(0.001);
-        for _ in 0..3 {
-            t.begin(None);
-            let _ = t.advance(Some(0), 82.4, 82.4, false, false);
-        }
-        let locked_id = t.active.unwrap().id;
-        assert!((t.measure_hint() - 82.4).abs() < 1e-6);
-
-        // 1-hop transient challenger: active untouched, measure_hint retains bias.
-        t.begin(None);
-        let o1 = t.advance(Some(5), 329.6, 329.6, false, false);
-        assert!(o1.challenger_active);
-        assert_eq!(t.active.unwrap().id, locked_id);
-        assert!((t.measure_hint() - 82.4).abs() < 1e-6);
-
-        // 2-hop persistent challenger: active still untouched, measure_hint drops to 0.0.
-        t.begin(None);
-        let o2 = t.advance(Some(5), 329.6, 329.6, false, false);
-        assert!(o2.challenger_active);
-        assert_eq!(t.active.unwrap().id, locked_id);
-        assert_eq!(t.measure_hint(), 0.0);
-
-        // Recovering to active drops challenger and restores hint without remint.
-        t.begin(None);
-        let o3 = t.advance(Some(0), 82.4, 82.4, false, false);
-        assert!(!o3.challenger_active);
-        assert_eq!(t.active.unwrap().id, locked_id);
-        assert!(t.challenger.is_none());
-        assert!((t.measure_hint() - 82.4).abs() < 1e-6);
     }
 }

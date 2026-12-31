@@ -2,8 +2,6 @@ use crate::PluckId;
 
 // Fixed capacity for N <= 12 (max N active readings + N move votes).
 const MAX_RECORDS: usize = 24;
-// Sustained pitch shift >= 1% and < 3.2% required before retuning a settled reading.
-const RETUNE_HOLD: u8 = 10;
 
 // Identity comes from the attack (`PluckId`). Only expiry and refinement windows
 // use the tick at which the reading settled. Every finalized `PluckId` resides in
@@ -15,8 +13,6 @@ struct SettledRecord {
     hz: f64,
     // Keep the unconditioned peak when continuity preferred a harmonic.
     alternative: Option<f64>,
-    // Consecutive direct hops 1%..3.2% away from `hz` (for held tuning turns).
-    retune_hops: u8,
 }
 
 pub(super) struct Survey<const N: usize> {
@@ -79,11 +75,6 @@ impl<const N: usize> Survey<N> {
             .map(|i| i as u8)
     }
 
-    pub fn slot_for_id(&self, id: PluckId) -> Option<usize> {
-        let idx = self.find_idx(id)?;
-        self.readings.iter().position(|r| *r == Some(idx))
-    }
-
     fn gc_unreferenced(&mut self) {
         let mut used = 0_u32;
         for &idx in self.votes.iter().chain(&self.readings).flatten() {
@@ -132,7 +123,6 @@ impl<const N: usize> Survey<N> {
             tick: self.tick,
             hz,
             alternative: (hz != primary).then_some(primary),
-            retune_hops: 0,
         });
         self.votes[N - 1] = Some(idx);
         self.resolve(idx);
@@ -154,15 +144,14 @@ impl<const N: usize> Survey<N> {
         let age = self.tick - rec.tick;
         if age <= 10 && (hz / rec.hz - 1.).abs() < 0.01 {
             rec.hz += (hz - rec.hz) / (age + 1) as f64;
-            rec.retune_hops = 0;
             self.resolve(idx);
             return true;
         }
         false
     }
 
-    /// Update a settled record in place on a sustained held turn (`1%..3.2%`, direct only)
-    /// without casting a second capo vote.
+    /// Update a settled record in place after a real pitch turn (`held == SETTLED`,
+    /// `< 3.2%`, direct only) without casting a second capo vote.
     pub fn retune_by_id(&mut self, id: PluckId, hz: f64) -> bool {
         let Some(idx) = self.find_idx(id) else {
             return false;
@@ -174,18 +163,10 @@ impl<const N: usize> Survey<N> {
         let Some(rec) = self.records[idx as usize].as_mut() else {
             return false;
         };
-        let age = self.tick - rec.tick;
-        let rel = (hz / rec.hz - 1.).abs();
-        if age > 10 && (0.01..0.032).contains(&rel) {
-            rec.retune_hops = rec.retune_hops.saturating_add(1);
-            if rec.retune_hops >= RETUNE_HOLD {
-                rec.hz = hz;
-                rec.tick = self.tick;
-                rec.retune_hops = 0;
-                return true;
-            }
-        } else {
-            rec.retune_hops = 0;
+        if (hz / rec.hz - 1.).abs() < 0.032 {
+            rec.hz = hz;
+            rec.tick = self.tick;
+            return true;
         }
         false
     }
@@ -405,10 +386,6 @@ mod tests {
             survey.tick(None);
         }
         let target_a = a * 1.02;
-        for _ in 0..RETUNE_HOLD - 1 {
-            assert!(!survey.retune_by_id(PluckId(2), target_a));
-            survey.tick(None);
-        }
         assert!(survey.retune_by_id(PluckId(2), target_a));
         assert_eq!(survey.confirmed, None, "retune must not cast a second vote");
         assert_eq!(
