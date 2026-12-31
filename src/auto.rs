@@ -154,7 +154,7 @@ impl<const N: usize> AutoTuner<N> {
                 (p.primary / upper - 1.).abs() < 0.012 && !p.supports_lower(hz, upper)
             }) && (previous / upper - 1.).abs() < 0.012
         };
-        let mut note = note.filter(|n| {
+        let note = note.filter(|n| {
             let continuing = ringing.is_some_and(|p| (n.hz / p - 1.).abs() < 0.012)
                 && last
                     .as_ref()
@@ -189,16 +189,15 @@ impl<const N: usize> AutoTuner<N> {
                 hz
             }
         });
-        // Once the string is identified, fuse agreeing estimates before
-        // smoothing. Keep the raw peak separate for independent capo votes.
-        if let Some(n) = note.as_mut() {
+        // S1: keep Sources' clean h.min(4.0 / h) residual-filtered pitch intact
+        // rather than blending/overwriting `n.hz` with raw `hz` (which may carry
+        // ringing residual peaks such as B3 at 3 * E2).
+        if let Some(n) = note.as_ref() {
             if self.tracker.sources.owner() == Some(n.index)
-                && Self::offset(hz, self.survey.base[n.index] * scale).is_some()
+                && self.tracker.sources.masked_age().is_some()
+                && Self::offset(n.hz, self.survey.base[n.index] * scale).is_some()
             {
-                if (n.hz / hz - 1.).abs() < 0.012 {
-                    hz = (n.hz + hz) * 0.5;
-                }
-                n.hz = hz;
+                hz = n.hz;
             }
         }
         // Select ONE (slot, step_hz, suppress_lock) for this hop before advancing
