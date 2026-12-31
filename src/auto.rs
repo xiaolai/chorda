@@ -1228,4 +1228,77 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn chaotic_3_hop_transient_retires_active_without_stealing_lock() {
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(0));
+        let orig = tuner.tracker.active().unwrap();
+        let orig_cell = tuner.string_cents(5);
+        assert!(orig.settlement.is_settled());
+        assert!(orig_cell.is_some());
+
+        // 2 distinct non-matching hops (X, Y) then returning to E4 must preserve active lock.
+        let mut t2 = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut t2, base, note, None, false);
+        }
+        let orig2 = t2.tracker.active().unwrap();
+        assert_eq!(feed(&mut t2, base, [targets[1]], None, false), Decision::Identifying);
+        assert_eq!(feed(&mut t2, base, [targets[2]], None, false), Decision::Identifying);
+        assert_eq!(t2.tracker.active().unwrap().id, orig2.id);
+        assert_eq!(t2.tracker.active().unwrap().phase, PluckPhase::Locked);
+        assert_eq!(t2.tracker.active().unwrap().held, orig2.held);
+        assert_eq!(t2.tracker.active().unwrap().settlement, orig2.settlement);
+        let resumed = feed(&mut t2, base, [targets[5]], None, false);
+        assert!(matches!(resumed, Decision::Locked { index: 5, acquired: false, .. }));
+        assert_eq!(t2.tracker.active().unwrap().id, orig2.id);
+
+        // 3 distinct non-matching hops (X, Y, Z) retire active with strictly larger PluckId
+        // in Acquiring { hops: 1 } while leaving the settled Survey record intact.
+        assert_eq!(feed(&mut tuner, base, [targets[1]], None, false), Decision::Identifying);
+        assert_eq!(feed(&mut tuner, base, [targets[2]], None, false), Decision::Identifying);
+        assert_eq!(feed(&mut tuner, base, [targets[3]], None, false), Decision::Identifying);
+        let replaced = tuner.tracker.active().unwrap();
+        assert!(replaced.id > orig.id);
+        assert_eq!(replaced.phase, PluckPhase::Acquiring { hops: 1 });
+        assert_eq!(replaced.smoothed_hz, None);
+        assert_eq!(replaced.slot, Some(3));
+        assert!(!replaced.settlement.is_settled());
+        assert_eq!(tuner.string_cents(5), orig_cell);
+        tuner.survey.assert_single_record_invariants();
+    }
+
+    #[test]
+    fn miss_streak_3_in_manual_mode_latches_wrong_string_or_identifying() {
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+        // 3 distinct non-matching wrong-slot hops latch WrongString.
+        let mut t1 = AutoTuner::new(0.0012);
+        let locked = feed(&mut t1, base, [targets[5]; 8], Some(5), false);
+        assert!(matches!(locked, Decision::Locked { index: 5, .. }));
+        assert_eq!(feed(&mut t1, base, [targets[1]], Some(5), false), Decision::Identifying);
+        assert_eq!(feed(&mut t1, base, [targets[2]], Some(5), false), Decision::Identifying);
+        assert_eq!(
+            feed(&mut t1, base, [targets[3]], Some(5), false),
+            Decision::WrongString { target: 5 }
+        );
+        assert_eq!(
+            t1.tracker.active().unwrap().phase,
+            PluckPhase::WrongString { target: 5 }
+        );
+        // 3 distinct non-matching slot=None hops emit Identifying (never WrongString).
+        let mut t2 = AutoTuner::new(0.0012);
+        let locked2 = feed(&mut t2, base, [targets[5]; 8], Some(5), false);
+        assert!(matches!(locked2, Decision::Locked { index: 5, .. }));
+        for hz in [460.0, 540.0, 620.0] {
+            assert_eq!(feed(&mut t2, base, [hz], Some(5), false), Decision::Identifying);
+        }
+        assert_eq!(t2.tracker.active().unwrap().phase, PluckPhase::Acquiring { hops: 0 });
+    }
 }

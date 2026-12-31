@@ -220,6 +220,8 @@ pub struct Tracker {
     active: Option<Pluck>,
     /// Isolated transient contender (never shadows or mutates `active`).
     challenger: Option<Candidate>,
+    /// Consecutive non-matching hops against `active` (retires chaotic immortal `active` at 3).
+    miss_streak: u8,
     pub noise_floor_rms: f32,
     pub measurement: Option<Measurement>,
 }
@@ -233,6 +235,7 @@ impl Tracker {
             manual_string: None,
             active: None,
             challenger: None,
+            miss_streak: 0,
             noise_floor_rms,
             measurement: None,
         }
@@ -250,6 +253,7 @@ impl Tracker {
     fn suppress_tail(&mut self) {
         self.active = None;
         self.challenger = None;
+        self.miss_streak = 0;
         self.measurement = None;
     }
 
@@ -257,6 +261,7 @@ impl Tracker {
     pub fn release(&mut self) {
         self.active = None;
         self.challenger = None;
+        self.miss_streak = 0;
         self.sources = Sources::default();
         self.measurement = None;
     }
@@ -394,6 +399,7 @@ impl Tracker {
             };
             self.active = Some(created);
             self.challenger = None;
+            self.miss_streak = 0;
             return Self::outcome(created, None, false);
         };
 
@@ -428,6 +434,7 @@ impl Tracker {
                     }
                     self.active = Some(p);
                     self.challenger = None;
+                    self.miss_streak = 0;
                     return Self::outcome(p, p.smoothed_hz.map(f64::from), false);
                 }
                 let renewed = Pluck {
@@ -443,6 +450,7 @@ impl Tracker {
                 };
                 self.active = Some(renewed);
                 self.challenger = None;
+                self.miss_streak = 0;
                 return Self::outcome(renewed, Some(hz), true);
             }
             return self.stage_challenger(p, slot, hz, obs_hz, Some(hid), suppress_lock);
@@ -459,6 +467,7 @@ impl Tracker {
         if delta < 0.012 && raw_delta < 0.012 && !obs_jump && !manual_retarget {
             // Continuous pitch trajectory: drop any transient challenger and keep `active.id`.
             self.challenger = None;
+            self.miss_streak = 0;
             let prev_obs_hz = p.obs_hz;
             p.hz = hz;
             p.obs_hz = obs_hz;
@@ -627,7 +636,37 @@ impl Tracker {
             };
             self.active = Some(promoted);
             self.challenger = None;
+            self.miss_streak = 0;
             return Self::outcome(promoted, out_hz, acquired);
+        }
+        self.miss_streak = self.miss_streak.saturating_add(1);
+        if self.miss_streak >= 3 {
+            let replaced = Pluck {
+                id: cand.onset,
+                origin: cand.origin,
+                phase: PluckPhase::Acquiring {
+                    hops: if suppress_lock { 0 } else { cand.hops.min(2) },
+                },
+                slot: cand.slot,
+                hz: cand.hz,
+                smoothed_hz: None,
+                held: if self.manual_string.is_none() {
+                    cand.stable_hops
+                } else {
+                    0
+                },
+                obs_hz,
+                settlement: Settlement::Unsettled,
+            };
+            if let Some(target) = self.manual_string {
+                if cand.slot.is_some_and(|s| s != target) {
+                    return self.latch_wrong_string(replaced, target);
+                }
+            }
+            self.active = Some(replaced);
+            self.challenger = None;
+            self.miss_streak = 0;
+            return Self::outcome(replaced, None, false);
         }
         cand.hops = cand.hops.min(2);
         cand.stable_hops = cand.stable_hops.min(2);
@@ -684,6 +723,7 @@ impl Tracker {
         p.held = 0;
         self.active = Some(p);
         self.challenger = None;
+        self.miss_streak = 0;
         StepOutcome {
             id: p.id,
             origin: p.origin,
