@@ -164,20 +164,20 @@ impl Sources {
                 a.masks[i] |= mask;
             }
             if a.frames == 4 {
-                // S2: Harmonic-family inhibition. A higher candidate whose target is
-                // a 2x..=4x integer multiple of another string with an active, audible
-                // fundamental that is itself rising (a.votes[low] > 0 or h=1 rising)
-                // and whose fundamental exceeds the candidate's h=1 amplitude is riding
-                // the lower string's overtones (e.g. 3*E2 ≈ B3), not a separate stroke.
-                let is_harmonic_alias = |cand: usize| -> bool {
-                    targets.iter().enumerate().any(|(low, &low_t)| {
+                // S2: Harmonic-family inhibition. If the winning candidate is a
+                // 2x..=4x integer multiple of another string whose fundamental is
+                // audible, rising (a.votes[low] > 0 or h=1 rising), and louder than
+                // the candidate's h=1, redirect the vote to that lower root rather
+                // than falling through to an unrelated weak string (e.g. E4->A2, B3->E2).
+                let harmonic_alias_root = |cand: usize| -> Option<usize> {
+                    targets.iter().enumerate().find_map(|(low, &low_t)| {
                         if low == cand {
-                            return false;
+                            return None;
                         }
                         let ratio = targets[cand] / low_t;
                         let mult = ratio.round();
                         if !(2.0..=4.0).contains(&mult) || (ratio / mult - 1.).abs() >= 0.032 {
-                            return false;
+                            return None;
                         }
                         let low_h1 = families[low][0];
                         let cand_h1 = families[cand][0];
@@ -185,22 +185,19 @@ impl Sources {
                             && (a.votes[low] > 0.0 || low_h1.rise > contrast || a.masks[low] & 1 != 0);
                         let cand_has_h3 =
                             a.masks[cand] & 0b0100 != 0 && families[cand][2].amp > gate;
-                        low_attacking && (!cand_has_h3 || low_h1.amp >= cand_h1.amp)
+                        (low_attacking && (!cand_has_h3 || low_h1.amp >= cand_h1.amp)).then_some(low)
                     })
                 };
-                let (i, score) = a
+                let (top_i, top_score) = a
                     .votes
                     .iter()
                     .enumerate()
-                    .filter(|(idx, _)| !is_harmonic_alias(*idx))
                     .max_by(|x, y| x.1.total_cmp(y.1))
-                    .unwrap_or_else(|| {
-                        a.votes
-                            .iter()
-                            .enumerate()
-                            .max_by(|x, y| x.1.total_cmp(y.1))
-                            .unwrap()
-                    });
+                    .unwrap();
+                let (i, score) = match harmonic_alias_root(top_i) {
+                    Some(root) => (root, &a.votes[root]),
+                    None => (top_i, top_score),
+                };
                 let remains = families[a.previous]
                     .iter()
                     .any(|q| q.amp > gate && q.rise < 0.);
