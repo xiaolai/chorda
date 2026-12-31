@@ -91,7 +91,7 @@ impl<const N: usize> AutoTuner<N> {
         let ringing = self.ringing.take();
         let pitch = spectrum(hop.power, hop.bin_hz, hop.noise_gate_rms);
         let prior = self.tracker.active;
-        let old = prior.map(|s| s.hz);
+        let old = prior.map(|s| s.obs_hz);
         let sustaining = old.is_some();
         let held = prior.map_or(0, |s| s.held);
         let observation = match self.tracker.gate(&hop, pitch, sustaining) {
@@ -215,7 +215,7 @@ impl<const N: usize> AutoTuner<N> {
             last.is_some(),
         );
         let voting = self.tracker.sources.voting();
-        let mut outcome = self.tracker.advance(slot, step_hz, suppress_lock);
+        let mut outcome = self.tracker.advance(slot, step_hz, hz, suppress_lock);
         let direct =
             outcome.origin == crate::PluckOrigin::Direct && self.tracker.sources.owner().is_none();
         if let Some(target) = outcome.wrong_string {
@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(p.held, 9);
         assert!(!p.settlement.is_settled());
         // Simulate hop 10 arriving while `voting == true`: skip commit, held becomes 10.
-        let out = tuner.tracker.advance(Some(5), e4_sharp, false);
+        let out = tuner.tracker.advance(Some(5), e4_sharp, e4_sharp, false);
         assert_eq!(out.held, 10);
         assert!(!out.settlement.is_settled());
         // Hop 11 arrives with `!voting`: MUST commit once even though held == 11 > 10.
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(tuner.detected_capo(), Some(0));
         let e4 = targets[5] * 2.0_f64.powf(30.0 / 1200.0);
         feed(&mut tuner, base, [e4; 9], None, false);
-        let out = tuner.tracker.advance(Some(5), e4, false);
+        let out = tuner.tracker.advance(Some(5), e4, e4, false);
         assert_eq!(out.held, 10);
         assert!(!out.settlement.is_settled());
         let active_id = out.id;
