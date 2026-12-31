@@ -1275,6 +1275,23 @@ mod tests {
         assert!(!replaced.settlement.is_settled());
         assert_eq!(tuner.string_cents(5), orig_cell);
         tuner.survey.assert_single_record_invariants();
+
+        // Coherent 2-hop candidate (X, Y, Y, Y) in AutoTuner (retire_chaotic=true) must
+        // NOT retire active early on hop 3 (cand.hops == 2); hop 4 promotes Y (kills M30).
+        let mut t3 = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut t3, base, note, None, false);
+        }
+        let orig3 = t3.tracker.active().unwrap();
+        assert_eq!(feed(&mut t3, base, [targets[1]], None, false), Decision::Identifying);
+        assert_eq!(feed(&mut t3, base, [targets[2]], None, false), Decision::Identifying);
+        assert_eq!(feed(&mut t3, base, [targets[2]], None, false), Decision::Identifying);
+        assert_eq!(t3.tracker.active().unwrap().id, orig3.id);
+        assert_eq!(t3.tracker.challenger().map(|c| c.hops), Some(2));
+        let promoted = feed(&mut t3, base, [targets[2]], None, false);
+        assert!(matches!(promoted, Decision::Locked { index: 2, acquired: true, .. }));
+        assert!(t3.tracker.active().unwrap().id > orig3.id);
+        t3.survey.assert_single_record_invariants();
     }
 
     #[test]
