@@ -47,14 +47,27 @@ impl<const N: usize> Survey<N> {
                 *entry = None;
             }
         }
-        if let (Some(i), Some(k)) = (manual_string, self.confirmed) {
-            for entry in self.votes.iter_mut().chain(&mut self.readings) {
-                if entry.is_some_and(|idx| {
-                    self.records[idx as usize]
-                        .and_then(|p| p.reading(&self.base, k))
-                        .is_some_and(|(j, _)| j == i)
-                }) {
-                    *entry = None;
+        if let Some(i) = manual_string {
+            // Clear the direct slot pointer even if a retune drifted past the ±55¢
+            // assignment limit (and remove any matching vote referencing that record).
+            if i < N {
+                if let Some(idx) = self.readings[i].take() {
+                    for v in &mut self.votes {
+                        if *v == Some(idx) {
+                            *v = None;
+                        }
+                    }
+                }
+            }
+            if let Some(k) = self.confirmed {
+                for entry in self.votes.iter_mut().chain(&mut self.readings) {
+                    if entry.is_some_and(|idx| {
+                        self.records[idx as usize]
+                            .and_then(|p| p.reading(&self.base, k))
+                            .is_some_and(|(j, _)| j == i)
+                    }) {
+                        *entry = None;
+                    }
                 }
             }
         }
@@ -484,5 +497,32 @@ mod tests {
         assert_eq!(play(&mut tuner, 0., 0., false), Decision::Silent);
         assert!(tuner.tracker.active().is_none());
         assert_eq!(cell, tuner.string_cents(1));
+    }
+
+    #[test]
+    fn manual_selection_clears_out_of_range_retuned_reading() {
+        let mut survey = Survey::new();
+        let freqs = tuning::frequencies(tuning::UKULELE, 440.0);
+        survey.base = freqs;
+        // Confirm capo 0 on ukulele (slot 0 = G4).
+        for (i, &hz) in freqs.iter().enumerate() {
+            survey.tick(None);
+            survey.commit_settled(PluckId(i as u64 + 1), hz, hz);
+        }
+        assert_eq!(survey.confirmed, Some(0));
+        // Replace slot 0 with +40¢, then retune to +59¢ (beyond ±55¢ reading limit).
+        let g4_p40 = survey.base[0] * 2.0_f64.powf(40.0 / 1200.0);
+        let g4_p59 = survey.base[0] * 2.0_f64.powf(59.0 / 1200.0);
+        survey.tick(None);
+        survey.commit_settled(PluckId(10), g4_p40, g4_p40);
+        for _ in 0..11 {
+            survey.tick(None);
+        }
+        assert!(survey.retune_by_id(PluckId(10), g4_p59));
+        assert!((survey.cents(0, 0).unwrap() - 59.0).abs() < 0.01);
+        // Manual selection of slot 0 must clear it despite >55¢ drift.
+        survey.tick(Some(0));
+        assert_eq!(survey.cents(0, 0), None);
+        survey.assert_single_record_invariants();
     }
 }

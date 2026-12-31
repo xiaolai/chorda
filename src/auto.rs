@@ -104,7 +104,7 @@ impl<const N: usize> AutoTuner<N> {
             return Decision::Muted;
         }
         // 180 ms of stable evidence, longer than the ~150 ms attack.
-        const SETTLED: u8 = 10;
+        const SETTLED: u8 = crate::SETTLED;
         // Measure once against the current fret. On a ringing guitar a pair of
         // strings can resemble partials of a nonexistent lower fundamental.
         let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
@@ -214,7 +214,7 @@ impl<const N: usize> AutoTuner<N> {
             hop.bin_hz,
             manual_string,
             last.is_some(),
-            prior.and_then(|p| p.slot),
+            prior.and_then(|p| p.slot.map(|s| (s, p.hz))),
         );
         let voting = self.tracker.sources.voting();
         let mut outcome = self.tracker.advance(
@@ -299,8 +299,13 @@ impl<const N: usize> AutoTuner<N> {
         }
         match gate_kind {
             GateKind::ForeignOrDisputed => {
-                self.tracker.sources.interrupt();
-                self.tracker.clear_live_lock(false);
+                let disputed_now = manual_string.is_none()
+                    && self.survey.confirmed.is_some()
+                    && self.survey.disputed.is_some();
+                if disputed_now || !outcome.challenger_active {
+                    self.tracker.sources.interrupt();
+                    self.tracker.clear_live_lock(false);
+                }
                 return Decision::Identifying;
             }
             GateKind::AttackWait => {
@@ -338,14 +343,15 @@ impl<const N: usize> AutoTuner<N> {
         bin_hz: f64,
         manual_string: Option<usize>,
         sustaining: bool,
-        prior_slot: Option<usize>,
+        prior_slot: Option<(usize, f64)>,
     ) -> (Option<usize>, f64, bool, GateKind) {
         // Before we know the transposition, slots are provisional.
         // An alias switching rank cannot displace a compatible assignment
-        // on a still-continuous trajectory.
+        // on a still-continuous trajectory (must be < 1.2% from prior.hz).
         if self.survey.confirmed.is_none() && manual_string.is_none() {
-            if let Some(slot) = prior_slot {
-                if note.as_ref().is_none_or(|n| n.index != slot)
+            if let Some((slot, slot_hz)) = prior_slot {
+                if (hz / slot_hz - 1.0).abs() < 0.012
+                    && note.as_ref().is_none_or(|n| n.index != slot)
                     && 1200. * (hz / targets[slot]).log2().abs() <= 260.
                 {
                     return (Some(slot), hz, false, GateKind::Normal);
@@ -914,6 +920,7 @@ mod tests {
         let mut power = [0.0; 513];
         power[80] = 1.0;
         power[160] = 0.5;
+        let settled_before_chall = tuner.tracker.active().unwrap();
         let d = tuner.process(
             Hop {
                 power: &power,
@@ -932,6 +939,49 @@ mod tests {
         assert!(!tuner.tracker.active().unwrap().settlement.is_settled());
         assert!(tuner.tracker.challenger().is_some());
         tuner.survey.assert_single_record_invariants();
+
+        // Fix #3: returning to the incumbent E4 after 1 foreign challenger hop must
+        // immediately resume Locked in 1 hop with the original PluckId and smoothed_hz.
+        let mut t_ret = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut t_ret, base, note, None, false);
+        }
+        let e4_settled = t_ret.tracker.active().unwrap();
+        let e4_smoothed = e4_settled.smoothed_hz;
+        assert_eq!(e4_settled.phase, PluckPhase::Locked);
+        let d_foreign = t_ret.process(
+            Hop {
+                power: &power,
+                bin_hz: foreign / 80.0,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        assert_eq!(d_foreign, Decision::Identifying);
+        assert_eq!(t_ret.tracker.active().unwrap().phase, PluckPhase::Locked);
+        assert_eq!(t_ret.tracker.active().unwrap().smoothed_hz, e4_smoothed);
+        let d_back = t_ret.process(
+            Hop {
+                power: &power,
+                bin_hz: targets[5] / 80.0,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        assert!(
+            matches!(d_back, Decision::Locked { index: 5, acquired: false, .. }),
+            "expected immediate 1-hop E4 resume, got {d_back:?}"
+        );
+        assert_eq!(t_ret.tracker.active().unwrap().id, e4_settled.id);
+        let _ = settled_before_chall;
 
         // Also test a Settled active with held == SETTLED: a 1-hop challenger 1.5% away
         // must NOT retune the settled record under active.id (kills M7 in auto.rs).
@@ -962,5 +1012,45 @@ mod tests {
             "1-hop challenger must never retune settled record under active.id"
         );
         t2.survey.assert_single_record_invariants();
+    }
+
+    #[test]
+    fn provisional_slot_does_not_mislabel_new_ukulele_pluck() {
+        let base = tuning::UKULELE;
+        let targets = tuning::frequencies(base, 440.0);
+        let mut tuner = AutoTuner::new(0.0012);
+        assert_eq!(tuner.detected_capo(), None);
+        // Play G4 (slot 0) then immediately A4 (slot 3, +12.2%, within 260¢ of G4) with no silence.
+        let g4 = feed(&mut tuner, base, [targets[0]; 8], None, false);
+        assert!(matches!(g4, Decision::Locked { index: 0, .. }), "expected G4 lock, got {g4:?}");
+        let a4 = feed(&mut tuner, base, [targets[3]; 8], None, false);
+        assert!(
+            matches!(a4, Decision::Locked { index: 3, cents, .. } if cents.abs() < 1.0),
+            "A4 must lock slot 3 near 0¢, not slot 0 at +200¢: {a4:?}"
+        );
+    }
+
+    #[test]
+    fn challenger_promotion_uses_stable_hops_not_total_hops() {
+        let base = tuning::UKULELE;
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(0));
+        // 2 hops at 410 Hz + 1 hop at 414.5 Hz (1.10% jump: <1.2% continuity, >=1.0% stability).
+        feed(&mut tuner, base, [410.0, 410.0], None, false);
+        feed(&mut tuner, base, [414.5; 9], None, false);
+        assert_eq!(
+            tuner.detected_capo(),
+            Some(0),
+            "only 9 stable hops at 414.5 Hz must NOT dispute capo yet"
+        );
+        feed(&mut tuner, base, [414.5], None, false);
+        assert_eq!(
+            tuner.detected_capo(),
+            None,
+            "10th stable hop at 414.5 Hz must dispute capo"
+        );
     }
 }

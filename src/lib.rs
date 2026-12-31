@@ -177,6 +177,10 @@ pub(crate) struct Pluck {
     pub(crate) settlement: Settlement,
 }
 
+/// Consecutive hops required to settle a reading into `Survey` and allow
+/// `SourceHandoff` renewal on an unsettled plain-`Tracker` sustain.
+pub(crate) const SETTLED: u8 = 10;
+
 /// Isolated 1..=2 hop competing hypothesis.
 /// NEVER mutates, overwrites, shadows, or clears `active` while unconfirmed.
 /// NEVER calls `Survey` observe / refine / retune.
@@ -187,6 +191,7 @@ pub(crate) struct Candidate {
     pub(crate) slot: Option<usize>,
     pub(crate) hz: f64,
     pub(crate) hops: u8,
+    pub(crate) stable_hops: u8,
 }
 
 /// Value-copy outcome emitted by `Tracker::advance` so `AutoTuner` never holds
@@ -406,7 +411,7 @@ impl Tracker {
                         return self.latch_wrong_string(p, target);
                     }
                 }
-                if p.origin == PluckOrigin::Direct && !p.settlement.is_settled() {
+                if p.origin == PluckOrigin::Direct && !p.settlement.is_settled() && p.held < SETTLED {
                     let prev_obs_hz = p.obs_hz;
                     p.origin = PluckOrigin::SourceHandoff;
                     p.hz = hz;
@@ -534,6 +539,7 @@ impl Tracker {
     ) -> StepOutcome {
         let mut cand = match self.challenger {
             Some(mut c) if c.slot == slot && (hz / c.hz - 1.0).abs() < 0.012 => {
+                let mut reset_stable = false;
                 if let Some(hid) = handoff {
                     if c.origin == PluckOrigin::Direct && hid.0 > active.id.0 {
                         c.onset = hid;
@@ -545,9 +551,16 @@ impl Tracker {
                             slot,
                             hz,
                             hops: 0,
+                            stable_hops: 0,
                         };
+                        reset_stable = true;
                     }
                 }
+                c.stable_hops = if reset_stable || (hz / c.hz - 1.0).abs() >= 0.01 {
+                    1
+                } else {
+                    c.stable_hops.saturating_add(1)
+                };
                 c.hops = c.hops.saturating_add(1);
                 c.hz = hz;
                 c
@@ -562,6 +575,7 @@ impl Tracker {
                 slot,
                 hz,
                 hops: 1,
+                stable_hops: 1,
             },
         };
         // Promote at 3 hops even when `slot` is `None` (foreign capo candidate)
@@ -599,7 +613,7 @@ impl Tracker {
                 smoothed_hz,
                 held: if self.manual_string.is_none() {
                     if (obs_hz / cand.hz - 1.0).abs() < 0.01 {
-                        cand.hops
+                        cand.stable_hops
                     } else {
                         1
                     }
@@ -614,14 +628,23 @@ impl Tracker {
             return Self::outcome(promoted, out_hz, acquired);
         }
         cand.hops = cand.hops.min(2);
+        cand.stable_hops = cand.stable_hops.min(2);
         self.challenger = Some(cand);
         // Live lock identity (`id`, `slot`, `hz`, `smoothed_hz`, `phase`, `settlement`)
-        // stays untouched on a 1..=2 hop challenger. If `active` is not yet settled,
-        // reset its consecutive-stability `held` counter so flickering octave aliases
-        // (e.g. 2*f0 <-> f0) cannot accumulate 10 hops and falsely dispute Survey.
+        // stays untouched on a 1..=2 hop challenger. Reset unsettled `held` and any
+        // incomplete `Acquiring` counter so incompatible blips cannot accumulate
+        // toward settlement or skip the 3-consecutive-hop acquisition rule.
         let mut active_out = active;
+        let mut modified = false;
         if !active_out.settlement.is_settled() {
             active_out.held = 0;
+            modified = true;
+        }
+        if matches!(active_out.phase, PluckPhase::Acquiring { .. }) {
+            active_out.phase = PluckPhase::Acquiring { hops: 0 };
+            modified = true;
+        }
+        if modified {
             self.active = Some(active_out);
         }
         StepOutcome {
@@ -996,6 +1019,105 @@ mod tests {
         assert_eq!(tracker.process(silent, |_| false), Decision::Silent);
         assert!(tracker.active().is_none());
         assert!(tracker.challenger().is_none());
+    }
+
+    #[test]
+    fn plain_tracker_repick_after_long_sustain_renews_id_and_acquires() {
+        let targets = hop(&[0.; 513]).targets_hz;
+        let add = |power: &mut [f64; 513], i: usize, amp: f64, cents: f64| {
+            for h in 1..=3 {
+                let bin = targets[i] * 2.0_f64.powf(cents / 1200.) * h as f64 / (48000. / 8192.);
+                for (k, value) in power
+                    .iter_mut()
+                    .enumerate()
+                    .skip(bin.round() as usize - 1)
+                    .take(3)
+                {
+                    *value += (amp / h as f64).powi(2) * (-0.4 * (k as f64 - bin).powi(2)).exp();
+                }
+            }
+        };
+        let mut tracker = Tracker::new(0.0012);
+        let mut sustain = [0.; 513];
+        add(&mut sustain, 2, 0.04, 0.0);
+        for _ in 0..48 {
+            tracker.process(hop(&sustain), |_| false);
+        }
+        let old_id = tracker.active().unwrap().id;
+        assert!(tracker.active().unwrap().held >= SETTLED);
+        let mut repick = [0.; 513];
+        add(&mut repick, 2, 0.12, 10.0);
+        let mut saw_renew = false;
+        for _ in 0..12 {
+            let d = tracker.process(hop(&repick), |_| false);
+            if matches!(d, Decision::Locked { index: 2, acquired: true, .. })
+                && tracker.active().unwrap().id > old_id
+            {
+                saw_renew = true;
+                break;
+            }
+        }
+        assert!(saw_renew, "confirmed re-pick after sustained plain lock must mint a new PluckId and emit acquired=true");
+    }
+
+    #[test]
+    fn interrupted_acquisition_resets_acquiring_hops() {
+        let mut tracker = Tracker::new(0.0012);
+        let seq = [19usize, 19, 25, 19];
+        let mut last = Decision::Silent;
+        for (i, bin) in seq.into_iter().enumerate() {
+            let mut psd = [0.0; BINS + 1];
+            psd[bin] = 1.0;
+            last = tracker.process(hop(&psd), |_| false);
+            assert_eq!(last, Decision::Identifying, "hop {i} (bin {bin}) must not lock");
+        }
+        assert_eq!(last, Decision::Identifying);
+        // Two more consecutive hops of bin 19 complete the 3-hop acquisition.
+        let mut psd = [0.0; BINS + 1];
+        psd[19] = 1.0;
+        assert_eq!(tracker.process(hop(&psd), |_| false), Decision::Identifying);
+        assert!(matches!(
+            tracker.process(hop(&psd), |_| false),
+            Decision::Locked { index: 1, acquired: true, .. }
+        ));
+    }
+
+    #[test]
+    fn fundamental_only_recovery_clears_residual_tail_after_transfer_stops() {
+        let targets = hop(&[0.; 513]).targets_hz;
+        let add = |power: &mut [f64; 513], i: usize, amp: f64| {
+            for h in 1..=3 {
+                let bin = targets[i] * h as f64 / (48000. / 8192.);
+                for (k, value) in power
+                    .iter_mut()
+                    .enumerate()
+                    .skip(bin.round() as usize - 1)
+                    .take(3)
+                {
+                    *value += (amp / h as f64).powi(2) * (-0.4 * (k as f64 - bin).powi(2)).exp();
+                }
+            }
+        };
+        let mut tracker = Tracker::new(0.0012);
+        let mut power = [0.; 513];
+        add(&mut power, 5, 0.16); // E4
+        for n in 0..48 {
+            if n == 18 {
+                add(&mut power, 2, 0.04); // quieter D3 transfer
+            }
+            tracker.process(hop(&power), |_| false);
+        }
+        // D3 stops; strong fundamental-only E4 stroke (bin 56 ≈ 328 Hz) must recover.
+        power.fill(0.0);
+        power[56] = 1.0;
+        let mut recovered = false;
+        for _ in 0..10 {
+            if matches!(tracker.process(hop(&power), |_| false), Decision::Locked { index: 5, .. }) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "strong fundamental-only E4 recovery must not stay permanently suppressed as residual");
     }
 
     #[test]

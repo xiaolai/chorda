@@ -142,9 +142,29 @@ impl Sources {
         }
         // Only the winning onset can re-arm a ringing string. Growth at
         // shared partials of a third string is not another stroke.
+        // A strong fundamental-only re-attack with no other string sounding
+        // also clears residual suppression so solo recovery is never blanked.
         let strongest = onset.iter().map(|x| x.0).fold(0., f64::max);
         for (i, family) in families.iter().enumerate() {
-            if (strongest > 0. && onset[i].0 == strongest) || family.iter().all(|p| p.amp < gate) {
+            let solo_reattack = self.attack.is_none()
+                && self.is_tail(i)
+                && family[0].amp > gate
+                && family[0].rise > contrast
+                && families.iter().enumerate().all(|(j, other)| {
+                    j == i
+                        || other.iter().enumerate().all(|(k, p)| {
+                            if p.amp < gate {
+                                return true;
+                            }
+                            let partial_hz = p.hz * (k + 1) as f64;
+                            let ratio = partial_hz / family[0].hz;
+                            k >= 1 && ratio >= 0.968 && (ratio / ratio.round() - 1.).abs() < 0.032
+                        })
+                });
+            if (strongest > 0. && onset[i].0 == strongest)
+                || family.iter().all(|p| p.amp < gate)
+                || solo_reattack
+            {
                 self.residual &= !(1 << i);
             }
         }
