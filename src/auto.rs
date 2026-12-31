@@ -33,9 +33,7 @@ pub struct AutoTuner<const N: usize> {
     tracker: Tracker,
     survey: Survey<N>,
     pitch: Option<Spectrum>,
-    tracked: Option<f64>,
     ringing: Option<f64>,
-    held: u8,
     attack: u8,
 }
 
@@ -46,14 +44,12 @@ impl<const N: usize> AutoTuner<N> {
             tracker: Tracker::new(noise_floor_rms),
             survey: Survey::new(),
             pitch: None,
-            tracked: None,
             ringing: None,
-            held: 0,
             attack: 0,
         }
     }
 
-    /// Applied offset, not a claim about the physical presence of a clamp.
+    /// Applied auto-detected capo offset (Chorda has no manual capo input).
     pub fn capo(&self) -> u8 {
         self.survey.confirmed.unwrap_or(0)
     }
@@ -84,16 +80,20 @@ impl<const N: usize> AutoTuner<N> {
     }
 
     pub fn process(&mut self, mut hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
+        let manual_string = hop.manual;
         if self.survey.base != hop.targets_hz {
             *self = Self::new(self.tracker.noise_floor_rms);
             self.survey.base = hop.targets_hz;
         }
-        self.survey.tick(hop.manual);
+        self.survey.tick(manual_string);
+        self.tracker.begin(manual_string);
         let last = self.pitch.take();
         let ringing = self.ringing.take();
         let pitch = spectrum(hop.power, hop.bin_hz, hop.noise_gate_rms);
-        let sustaining = self.tracked.is_some();
-        let old = self.tracked.take();
+        let prior = self.tracker.active;
+        let old = prior.map(|s| s.hz);
+        let sustaining = old.is_some();
+        let held = prior.map_or(0, |s| s.held);
         let observation = match self.tracker.gate(&hop, pitch, sustaining) {
             Ok(hz) => hz,
             Err(rejected) => return rejected,
@@ -107,16 +107,45 @@ impl<const N: usize> AutoTuner<N> {
         const SETTLED: u8 = 10;
         // Measure once against the current fret. On a ringing guitar a pair of
         // strings can resemble partials of a nonexistent lower fundamental.
-        let previous = self.tracker.locked.map_or(0.0, |(_, hz)| hz as f64);
+        let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| hz);
         let fret = self.capo();
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
+        // Keep `Sources` off during manual string selection (intentional #3934 scope).
         let note = if N == 6 && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
             let targets = std::array::from_fn(|i| hop.targets_hz[i] * scale);
-            self.tracker
-                .measure(hop.power, hop.bin_hz, &targets, previous)
+            self.tracker.measure(
+                hop.power,
+                hop.bin_hz,
+                &targets,
+                previous,
+                (manual_string.is_none() && self.detected_capo().is_some())
+                    .then_some(hop.noise_gate_rms),
+            )
         } else {
             None
         };
+        if note
+            .as_ref()
+            .is_some_and(|n| self.tracker.sources.is_tail(n.index))
+        {
+            self.tracker.suppress_tail();
+            self.pitch = Some(observation);
+            return Decision::Identifying;
+        }
+        let hz = note
+            .as_ref()
+            .filter(|n| {
+                let ratio = hz / n.hz;
+                (self.tracker.sources.masked_age().is_some()
+                    || self.tracker.sources.rejects(hz, &self.survey.base, scale))
+                    && (self
+                        .survey
+                        .base
+                        .iter()
+                        .any(|t| Self::offset(hz, *t * scale).is_some())
+                        || (ratio >= 1.9 && (ratio / ratio.round() - 1.).abs() < 0.012))
+            })
+            .map_or(hz, |n| n.hz);
         // Distinguish an upper string that was already sounding from an upper
         // string newly plucked over low residual energy. Only the former may
         // be explained away by the onset of a lower harmonic series.
@@ -125,9 +154,11 @@ impl<const N: usize> AutoTuner<N> {
                 (p.primary / upper - 1.).abs() < 0.012 && !p.supports_lower(hz, upper)
             }) && (previous / upper - 1.).abs() < 0.012
         };
-        let note = note.filter(|n| {
+        let mut note = note.filter(|n| {
             let continuing = ringing.is_some_and(|p| (n.hz / p - 1.).abs() < 0.012)
-                && old.is_some_and(|p| (hz / p - 1.).abs() < 0.012);
+                && last
+                    .as_ref()
+                    .is_some_and(|p| (hz / p.primary - 1.).abs() < 0.012);
             if (sustained(n.hz) || continuing) && observation.supports_lower(hz, n.hz) {
                 self.ringing = Some(n.hz);
                 false
@@ -138,8 +169,8 @@ impl<const N: usize> AutoTuner<N> {
 
         // Only resolve harmonic ambiguity if the current spectrum still
         // supports the same lock. Never prime a new attack from the last note.
-        let hz = note.as_ref().map_or(hz, |note| {
-            if (note.hz - previous).abs() >= 0.012 * previous || self.held == 0 {
+        let mut hz = note.as_ref().map_or(hz, |note| {
+            if (note.hz - previous).abs() >= 0.012 * previous || held == 0 {
                 return hz;
             }
             let r = note.hz / hz;
@@ -148,7 +179,7 @@ impl<const N: usize> AutoTuner<N> {
                 && (r / r.round() - 1.0).abs() < 0.018
                 && (r > 2.5 || bin(note.hz) > bin(hz));
             let overtone = (2.0 * r - 1.0).abs() < 0.012
-                && self.held >= SETTLED
+                && held >= SETTLED
                 && old.is_some_and(|p| (p / previous - 1.0).abs() < 0.012);
             if (subharmonic || overtone)
                 && Self::offset(note.hz, self.survey.base[note.index] * scale).is_some()
@@ -158,64 +189,130 @@ impl<const N: usize> AutoTuner<N> {
                 hz
             }
         });
-        let continuing = old.is_some_and(|p| (hz / p - 1.0).abs() < 0.01);
-        self.tracked = Some(hz);
-        self.held = if continuing {
-            self.held.saturating_add(1)
-        } else {
-            1
-        };
-        if hop.manual.is_some() {
-            self.held = 0;
-        } else {
-            if self.held == SETTLED {
-                self.survey.observe(hz, observation.primary);
-            } else if self.held > SETTLED && self.held <= SETTLED + 10 {
-                self.survey.refine(hz, self.held - SETTLED);
+        // Once the string is identified, fuse agreeing estimates before
+        // smoothing. Keep the raw peak separate for independent capo votes.
+        if let Some(n) = note.as_mut() {
+            if self.tracker.sources.owner() == Some(n.index)
+                && Self::offset(hz, self.survey.base[n.index] * scale).is_some()
+            {
+                if (n.hz / hz - 1.).abs() < 0.012 {
+                    hz = (n.hz + hz) * 0.5;
+                }
+                n.hz = hz;
+            }
+        }
+        // Select ONE (slot, step_hz, suppress_lock) for this hop before advancing
+        // the single live `Pluck`. No detached `track` vs `confirm` split.
+        let applied_targets: [f64; N] = std::array::from_fn(|i| hop.targets_hz[i] * scale);
+        let (slot, step_hz, suppress_lock) = self.select_target(
+            &applied_targets,
+            note.as_ref(),
+            hz,
+            previous,
+            hop.power,
+            hop.bin_hz,
+            manual_string,
+            last.is_some(),
+        );
+        let voting = self.tracker.sources.voting();
+        let mut outcome = self.tracker.advance(slot, step_hz, suppress_lock);
+        let direct =
+            outcome.origin == crate::PluckOrigin::Direct && self.tracker.sources.owner().is_none();
+        if let Some(target) = outcome.wrong_string {
+            self.pitch = Some(observation);
+            return Decision::WrongString { target };
+        }
+        // Monotonic settlement via `held >= SETTLED` (never `== SETTLED`) so a
+        // transient `Sources` voting window can never permanently drop history writes.
+        if !voting && manual_string.is_none() {
+            if outcome.held >= SETTLED && !outcome.settlement.is_settled() {
+                if let Some(tick) = self
+                    .survey
+                    .commit_settled(outcome.id, hz, observation.primary)
+                {
+                    self.tracker.record_settlement(outcome.id, tick, outcome.slot);
+                    outcome.settlement.mark_settled(tick, outcome.slot);
+                }
+            } else if outcome.settlement.is_settled() {
+                if self.survey.refine_by_id(outcome.id, hz) {
+                    self.tracker.record_refinement(outcome.id, false);
+                    outcome.settlement.mark_refined(false);
+                } else if direct && self.survey.retune_by_id(outcome.id, hz) {
+                    self.tracker.record_refinement(outcome.id, true);
+                    outcome.settlement.mark_refined(true);
+                }
             }
         }
         self.pitch = Some(observation);
         if self.capo() != fret {
-            self.tracker.release();
+            // Capo confirmation remapped targets: reattribute `active.slot` in place
+            // without reminting `PluckId` or rolling back settlement.
+            self.tracker.sources = Default::default();
+            let mapped = if outcome.settlement.is_settled() {
+                self.survey.slot_for_id(outcome.id)
+            } else {
+                None
+            };
+            self.tracker.reattribute_active(outcome.id, mapped);
+            outcome.slot = mapped;
+            outcome.settlement.reattribute_slot(mapped);
+        } else if outcome.settlement.is_settled() {
+            self.survey.reattribute_by_id(outcome.id, outcome.slot);
         }
-        let applied = 2.0_f64.powf(self.capo() as f64 / 12.0);
+        let new_scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
         for t in &mut hop.targets_hz {
-            *t *= applied;
+            *t *= new_scale;
         }
-        if let Some(note) = note.filter(|_| fret == self.capo()) {
-            let targets = &hop.targets_hz;
+        let disputed = manual_string.is_none()
+            && self.survey.confirmed.is_some()
+            && self.survey.disputed.is_some();
+        if disputed && !suppress_lock {
+            self.tracker.sources.interrupt();
+        }
+        self.tracker
+            .project_decision(outcome, &hop.targets_hz, hop.tolerance_cents, disputed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_target(
+        &mut self,
+        targets: &[f64; N],
+        note: Option<&crate::Note>,
+        hz: f64,
+        previous: f64,
+        power: &[f64; crate::BINS + 1],
+        bin_hz: f64,
+        manual_string: Option<usize>,
+        sustaining: bool,
+    ) -> (Option<usize>, f64, bool) {
+        if let Some(note) = note {
             // Don't acquire a lower subharmonic just because it fits an
             // open target. An existing lock can survive a stronger overtone.
             if note.hz >= hz * (1.0 - 0.012) || (note.hz - previous).abs() < 0.012 * previous {
-                let slot = hop
-                    .manual
+                let slot = manual_string
                     .filter(|&i| targets.get(i) == Some(&targets[note.index]))
                     .unwrap_or(note.index);
                 // A high pluck can outrank a body resonance, but not
                 // a low string with a stronger second partial.
                 let dominant_high = note.hz > 2.5 * hz
-                    && note.amplitude.powi(2)
-                        >= hop.power[(2.0 * hz / hop.bin_hz).round() as usize];
+                    && note.amplitude.powi(2) >= power[(2.0 * hz / bin_hz).round() as usize];
                 if self.survey.confirmed.is_none()
-                    || hop.manual.is_some()
+                    || manual_string.is_some()
                     || (self.survey.disputed.is_none()
                         && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
                         && Self::offset(note.hz, targets[slot]).is_some())
                 {
-                    return self.tracker.confirm(&hop, slot, note.hz);
+                    return (Some(slot), note.hz, false);
                 }
             }
         }
         // A new pluck can lock before it has lasted long enough to vote.
         // Don't tell the player to retune against a possibly obsolete fret.
-        if hop.manual.is_none() && self.survey.confirmed.is_some() {
-            let foreign = !hop
-                .targets_hz
-                .iter()
-                .any(|&t| Self::offset(hz, t).is_some());
+        if manual_string.is_none() && self.survey.confirmed.is_some() {
+            let foreign = !targets.iter().any(|&t| Self::offset(hz, t).is_some());
             if self.survey.disputed.is_some() || foreign {
-                self.tracker.release();
-                return Decision::Identifying;
+                self.tracker.sources.interrupt();
+                return (None, hz, true);
             }
         }
         // Ignore short attack resonances before the normal three-hop lock.
@@ -224,31 +321,26 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             4
         };
-        if self.attack > 0 {
-            self.tracker.release();
-            return Decision::Identifying;
-        }
-
         let mut nearest = 0;
         let mut distance = f64::INFINITY;
-        for (i, target) in hop.targets_hz.iter().enumerate() {
+        for (i, target) in targets.iter().enumerate() {
             let cents = (hz / *target).log2().abs() * 1200.0;
-            if cents < distance || (cents == distance && hop.manual == Some(i)) {
+            if cents < distance || (cents == distance && manual_string == Some(i)) {
                 nearest = i;
                 distance = cents;
             }
         }
         if distance > 260.0 {
-            self.tracker.release();
-            return Decision::Identifying;
+            return (None, hz, true);
         }
-        self.tracker.confirm(&hop, nearest, hz)
+        (Some(nearest), hz, self.attack > 0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{PluckPhase, Settlement};
 
     fn pluck<const N: usize>(
         tuner: &mut AutoTuner<N>,
@@ -285,6 +377,7 @@ mod tests {
                 },
                 |_| bleed,
             );
+            tuner.survey.assert_single_record_invariants();
         }
         result
     }
@@ -580,6 +673,17 @@ mod tests {
                 power[28] = 0.0625;
                 power[42] = 0.01;
             }
+            if frame == 9 {
+                // Three hops of clear lower evidence must suffice for lock.
+                assert!(
+                    matches!(decision, Decision::Locked { index: 0, .. }),
+                    "frame 9: {decision:?}, active={:?}, chal={:?}, owner={:?}, src_onset={:?}",
+                    tuner.tracker.active(),
+                    tuner.tracker.challenger(),
+                    tuner.tracker.sources.owner(),
+                    tuner.tracker.sources.onset(0),
+                );
+            }
             if frame == 22 {
                 assert!(matches!(decision, Decision::Locked { index: 0, .. }));
                 // Re-pluck the high string. Its upper partials rise and then
@@ -660,5 +764,53 @@ mod tests {
             pluck(&mut tuner, tuning::GUITAR_12, 59, Some(11), false),
             Decision::WrongString { target: 11 }
         );
+    }
+
+    #[test]
+    fn inv_no_missed_settlement_when_voting_blocks_hop_10() {
+        // CGEffex-style delayed settlement: held reaches >= 10 while voting is active,
+        // then clears on hop 11. `held >= SETTLED` MUST commit once on hop 11.
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        let e4_sharp = targets[5] * 2.0_f64.powf(30.0 / 1200.0);
+        let mut power = [0.0; 513];
+        power[80] = 1.0;
+        power[160] = 0.5;
+        // Feed 9 hops so held == 9 and Unsettled.
+        feed(&mut tuner, base, [e4_sharp; 9], None, false);
+        let p = tuner.tracker.active().unwrap();
+        assert_eq!(p.held, 9);
+        assert!(!p.settlement.is_settled());
+        // Simulate hop 10 arriving while `voting == true`: skip commit, held becomes 10.
+        let out = tuner.tracker.advance(Some(5), e4_sharp, false);
+        assert_eq!(out.held, 10);
+        assert!(!out.settlement.is_settled());
+        // Hop 11 arrives with `!voting`: MUST commit once even though held == 11 > 10.
+        let make_hop = |hz: f64| Hop {
+            power: &power,
+            bin_hz: hz / 80.0,
+            rms: 0.1,
+            targets_hz: targets,
+            manual: None,
+            tolerance_cents: 5.0,
+            noise_gate_rms: 0.004,
+        };
+        tuner.process(make_hop(e4_sharp), |_| false);
+        let p = tuner.tracker.active().unwrap();
+        assert_eq!(p.phase, PluckPhase::Locked);
+        assert!(p.held >= 11);
+        assert!(matches!(p.settlement, Settlement::Settled { .. }));
+        assert!((tuner.string_cents(5).unwrap() - 30.0).abs() < 0.1);
+        // Hop 12 must refine in place without committing a duplicate record.
+        tuner.process(make_hop(e4_sharp * 1.0005), |_| false);
+        assert!(matches!(
+            tuner.tracker.active().unwrap().settlement,
+            Settlement::Refined { refinements: 1, retuned: false, .. }
+        ));
+        tuner.survey.assert_single_record_invariants();
     }
 }

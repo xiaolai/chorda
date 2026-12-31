@@ -1,0 +1,305 @@
+//! Source ownership when a new pluck starts over ringing strings.
+use super::{Note, Peak, PluckId};
+
+#[derive(Default)]
+struct Attack {
+    id: PluckId,
+    previous: usize,
+    frames: u8,
+    votes: [f64; 6],
+    masks: [u8; 6],
+    level: f64,
+}
+
+// Only partials that rose at the attack can identify this stroke.
+// The reference follows their pitch, not whichever bin is loudest next.
+struct Voice {
+    id: PluckId,
+    index: usize,
+    mask: u8,
+    hz: f64,
+    frames: u8,
+    masked: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Sources {
+    envelope: [[f32; 4]; 6],
+    voice: Option<Voice>,
+    residual: u8,
+    level: f64,
+    age: u8,
+    attack: Option<Attack>,
+}
+
+impl Sources {
+    // An off-target attack breaks pitch continuity. Only the ringing
+    // mask and its level references survive until attribution.
+    pub(super) fn interrupt(&mut self) {
+        if self.residual == 0 {
+            *self = Self::default();
+        } else {
+            self.voice = None;
+            self.attack = None;
+            self.age = 0;
+        }
+    }
+
+    pub(super) fn is_tail(&self, index: usize) -> bool {
+        self.residual & (1 << index) != 0
+    }
+
+    pub(super) fn rejects(&self, hz: f64, targets: &[f64], scale: f64) -> bool {
+        targets
+            .iter()
+            .enumerate()
+            .any(|(i, t)| self.is_tail(i) && (hz / (t * scale) - 1.).abs() < 0.032)
+    }
+
+    pub(super) fn owner(&self) -> Option<usize> {
+        self.voice.as_ref().map(|v| v.index)
+    }
+
+    pub(super) fn onset(&self, slot: usize) -> Option<PluckId> {
+        self.voice
+            .as_ref()
+            .filter(|v| v.index == slot && v.frames == 1)
+            .map(|v| v.id)
+    }
+
+    pub(super) fn voting(&self) -> bool {
+        self.attack
+            .as_ref()
+            .is_some_and(|a| a.level > self.level * 1.6 || self.voice.is_some())
+    }
+
+    pub(super) fn masked_age(&self) -> Option<u8> {
+        self.voice.as_ref().filter(|v| v.masked).map(|v| v.frames)
+    }
+
+    // A new family of peaks can emerge well below the old string's RMS.
+    // Measure positive growth at each partial against its own envelope;
+    // no fundamental is required (it can coincide with the old string).
+    pub(super) fn follow(
+        &mut self,
+        peaks: &[Peak],
+        targets: &[f64; 6],
+        gate: f64,
+        (now, locked): (PluckId, Option<(usize, f64)>),
+        best: &Note,
+    ) -> Option<Note> {
+        let level = peaks.iter().map(|p| p.amp * p.amp).sum::<f64>().sqrt();
+        // Apply the same amplitude contrast used for peak retention to
+        // the *growth* of each component, not the loudest shared peak.
+        let contrast = gate.max(0.03 * level);
+        let mut families = [[Peak::default(); 4]; 6];
+        let mut onset = [(0., 0u8); 6];
+        let prior = self.envelope;
+        for (i, &target) in targets.iter().enumerate() {
+            let family = &mut families[i];
+            for p in peaks {
+                let h = (p.hz / target).round();
+                if (1.0..=4.0).contains(&h) && (p.hz / (target * h) - 1.).abs() < 0.032 {
+                    let q = &mut family[h as usize - 1];
+                    if p.amp > q.amp {
+                        q.hz = p.hz / h;
+                        q.amp = p.amp;
+                    }
+                }
+            }
+            for (p, history) in family.iter_mut().zip(&mut self.envelope[i]) {
+                let old = f64::from(*history);
+                p.rise = p.amp - 1.6 * old;
+                if self.attack.is_none() {
+                    *history = (old + 0.2 * (p.amp - old)) as f32;
+                }
+            }
+            for seed in family.iter().filter(|p| p.rise > contrast) {
+                let mut score = 0.;
+                let mut mask = 0u8;
+                for (j, q) in family.iter().enumerate() {
+                    if q.rise > contrast && (q.hz / seed.hz - 1.).abs() < 0.012 {
+                        score += q.rise / ((j + 1) as f64).sqrt();
+                        mask |= 1 << j;
+                    }
+                }
+                if mask.count_ones() >= 2 && score > onset[i].0 {
+                    onset[i] = (score, mask);
+                }
+            }
+        }
+        // Only the winning onset can re-arm a ringing string. Growth at
+        // shared partials of a third string is not another stroke.
+        let strongest = onset.iter().map(|x| x.0).fold(0., f64::max);
+        for (i, family) in families.iter().enumerate() {
+            if (strongest > 0. && onset[i].0 == strongest) || family.iter().all(|p| p.amp < gate) {
+                self.residual &= !(1 << i);
+            }
+        }
+        // Do not commit the first transient: an alias often crosses the
+        // input floor before the root. Compare all families over one Hann
+        // window, relative to the energy of the incumbent.
+        if let Some((old, _)) = locked {
+            self.age = self.age.saturating_add(1);
+            if self.age >= 8
+                && self.attack.is_none()
+                && families[old].iter().any(|p| p.amp > gate)
+                && strongest > level * 0.045
+            {
+                self.envelope = prior;
+                self.attack = Some(Attack {
+                    id: now,
+                    previous: old,
+                    level,
+                    ..Attack::default()
+                });
+            }
+        } else {
+            self.age = 0;
+        }
+        if let Some(a) = &mut self.attack {
+            a.frames += 1;
+            for (i, (growth, mask)) in onset.iter().enumerate() {
+                a.votes[i] += growth;
+                a.masks[i] |= mask;
+            }
+            if a.frames == 4 {
+                let (i, score) = a
+                    .votes
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.total_cmp(y.1))
+                    .unwrap();
+                let remains = families[a.previous]
+                    .iter()
+                    .any(|q| q.amp > gate && q.rise < 0.);
+                let current = families[i]
+                    .iter()
+                    .enumerate()
+                    .filter(|(h, q)| a.masks[i] & (1 << h) != 0 && q.amp > gate)
+                    .count();
+                // Even components alone also fit a higher octave. Require
+                // odd support before displacing a ringing fundamental.
+                // A re-pick renews the settlement, not ownership of
+                // frequencies that were shared before the first attack.
+                // A changing balance between partials during decay is not
+                // another clean pluck. Require a level rebound unless a
+                // masked source has its own independently rising partials.
+                let distinct = if i == a.previous {
+                    a.level.max(level) > self.level * 1.6
+                        || self
+                            .voice
+                            .as_ref()
+                            .is_some_and(|v| v.masked && v.index == i)
+                } else {
+                    remains
+                };
+                if distinct && current >= 2 && a.masks[i] & 0b0101 != 0 && *score > a.level * 0.14 {
+                    self.voice = Some(Voice {
+                        id: a.id,
+                        index: i,
+                        mask: self
+                            .voice
+                            .as_ref()
+                            .filter(|v| v.index == i)
+                            .map_or(a.masks[i], |v| v.mask),
+                        hz: 0.,
+                        frames: 0,
+                        masked: best.index == a.previous || a.masks[i] & 1 == 0,
+                    });
+                    self.residual |= 1 << a.previous;
+                    self.residual &= !(1 << i);
+                }
+                self.age = 0;
+                self.attack = None;
+            }
+        }
+        if self.attack.is_none() {
+            self.level = level.max(self.level + 0.2 * (level - self.level));
+        }
+        let voice = self.voice.as_ref()?;
+        let index = voice.index;
+        if best.index != index && !self.is_tail(best.index) {
+            // When a voice fades, a partial of an older string can win
+            // the spectral ranking without any new excitation of its own.
+            if voice.frames >= 20
+                && self.attack.is_none()
+                && onset[best.index].0 == 0.
+                && targets.iter().enumerate().any(|(slot, t)| {
+                    let ratio = best.hz / t;
+                    self.is_tail(slot) && ratio >= 1.9 && (ratio / ratio.round() - 1.).abs() < 0.032
+                })
+            {
+                self.residual |= 1 << best.index;
+                self.voice = None;
+                return None;
+            }
+            // Only an actually competing source needs to stay excluded
+            // across subsequent strokes.
+            if self.masked_age().is_none() {
+                self.residual = 0;
+            }
+            self.voice = None;
+            return None;
+        }
+        let voice = self.voice.as_mut()?;
+        // Use the accepted trajectory, not the last individual peak, as
+        // the reference for a settled source. A short chain of overlapping
+        // bins must not drag a fading note onto a ringing neighbour.
+        let reference = locked
+            .filter(|&(i, _)| i == index && voice.frames >= 20)
+            .map_or(voice.hz, |(_, hz)| hz);
+        let mut note = Note {
+            index,
+            ..Note::default()
+        };
+        for (j, p) in families[index].iter().enumerate() {
+            if voice.mask & (1 << j) == 0 || p.amp <= gate * 0.25 {
+                continue;
+            }
+            if voice.frames >= 3 && (p.hz / reference - 1.).abs() > 0.012 {
+                continue;
+            }
+            note.hz += p.amp * p.hz;
+            note.score += p.amp;
+            note.count += 1;
+            note.amplitude = note.amplitude.max(p.amp);
+        }
+        if note.count == 0 {
+            // Losing every owned partial is a release, not permission to
+            // reconstruct the same string from the other strings' tails.
+            if self.residual != 0 && voice.frames >= 20 {
+                self.residual |= 1 << index;
+            }
+            self.voice = None;
+            return None;
+        }
+        note.hz /= note.score;
+        // A still-ringing open string can be a partial of this note.
+        // Never reintroduce its peak via the full-spectrum estimate.
+        if best.index == index
+            && voice.mask & 1 != 0
+            && !targets.iter().enumerate().any(|(slot, &hz)| {
+                let h = (hz / note.hz).round();
+                self.residual & (1 << slot) != 0
+                    && h >= 2.
+                    && (hz / (h * note.hz) - 1.).abs() < 0.032
+            })
+            && (best.hz / note.hz - 1.).abs() < 0.006
+        {
+            note.hz = best.hz;
+        }
+        voice.hz = note.hz;
+        voice.frames = voice.frames.saturating_add(1);
+        if !voice.masked && best.index == index {
+            return None;
+        }
+        if !voice.masked && voice.frames > 20 {
+            self.voice = None;
+            self.residual = 0;
+            return None;
+        }
+        voice.masked = true;
+        Some(note)
+    }
+}
