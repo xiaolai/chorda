@@ -177,8 +177,7 @@ pub(crate) struct Pluck {
     pub(crate) settlement: Settlement,
 }
 
-/// Consecutive hops required to settle a reading into `Survey` and allow
-/// `SourceHandoff` renewal on an unsettled plain-`Tracker` sustain.
+/// Consecutive hops required to settle a reading into `Survey`.
 pub(crate) const SETTLED: u8 = 10;
 
 /// Isolated 1..=2 hop competing hypothesis.
@@ -190,6 +189,7 @@ pub(crate) struct Candidate {
     pub(crate) origin: PluckOrigin,
     pub(crate) slot: Option<usize>,
     pub(crate) hz: f64,
+    pub(crate) obs_hz: f64,
     pub(crate) hops: u8,
     pub(crate) stable_hops: u8,
 }
@@ -411,7 +411,10 @@ impl Tracker {
                         return self.latch_wrong_string(p, target);
                     }
                 }
-                if p.origin == PluckOrigin::Direct && !p.settlement.is_settled() && p.held < SETTLED {
+                if p.origin == PluckOrigin::Direct
+                    && !p.settlement.is_settled()
+                    && hid.0.saturating_sub(p.id.0) <= 4
+                {
                     let prev_obs_hz = p.obs_hz;
                     p.origin = PluckOrigin::SourceHandoff;
                     p.hz = hz;
@@ -550,17 +553,19 @@ impl Tracker {
                             origin: PluckOrigin::SourceHandoff,
                             slot,
                             hz,
+                            obs_hz,
                             hops: 0,
                             stable_hops: 0,
                         };
                         reset_stable = true;
                     }
                 }
-                c.stable_hops = if reset_stable || (hz / c.hz - 1.0).abs() >= 0.01 {
+                c.stable_hops = if reset_stable || (obs_hz / c.obs_hz - 1.0).abs() >= 0.01 {
                     1
                 } else {
                     c.stable_hops.saturating_add(1)
                 };
+                c.obs_hz = obs_hz;
                 c.hops = c.hops.saturating_add(1);
                 c.hz = hz;
                 c
@@ -574,6 +579,7 @@ impl Tracker {
                 },
                 slot,
                 hz,
+                obs_hz,
                 hops: 1,
                 stable_hops: 1,
             },
@@ -612,11 +618,7 @@ impl Tracker {
                 hz: cand.hz,
                 smoothed_hz,
                 held: if self.manual_string.is_none() {
-                    if (obs_hz / cand.hz - 1.0).abs() < 0.01 {
-                        cand.stable_hops
-                    } else {
-                        1
-                    }
+                    cand.stable_hops
                 } else {
                     0
                 },
@@ -1037,27 +1039,32 @@ mod tests {
                 }
             }
         };
-        let mut tracker = Tracker::new(0.0012);
-        let mut sustain = [0.; 513];
-        add(&mut sustain, 2, 0.04, 0.0);
-        for _ in 0..48 {
-            tracker.process(hop(&sustain), |_| false);
-        }
-        let old_id = tracker.active().unwrap().id;
-        assert!(tracker.active().unwrap().held >= SETTLED);
-        let mut repick = [0.; 513];
-        add(&mut repick, 2, 0.12, 10.0);
-        let mut saw_renew = false;
-        for _ in 0..12 {
-            let d = tracker.process(hop(&repick), |_| false);
-            if matches!(d, Decision::Locked { index: 2, acquired: true, .. })
-                && tracker.active().unwrap().id > old_id
-            {
-                saw_renew = true;
-                break;
+        for cents in [10.0, 19.0, 20.0] {
+            let mut tracker = Tracker::new(0.0012);
+            let mut sustain = [0.; 513];
+            add(&mut sustain, 2, 0.04, 0.0);
+            for _ in 0..48 {
+                tracker.process(hop(&sustain), |_| false);
             }
+            let old_id = tracker.active().unwrap().id;
+            assert!(tracker.active().unwrap().held >= SETTLED);
+            let mut repick = [0.; 513];
+            add(&mut repick, 2, 0.12, cents);
+            let mut saw_renew = false;
+            for _ in 0..12 {
+                let d = tracker.process(hop(&repick), |_| false);
+                if matches!(d, Decision::Locked { index: 2, acquired: true, .. })
+                    && tracker.active().unwrap().id > old_id
+                {
+                    saw_renew = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_renew,
+                "confirmed +{cents}c re-pick after sustained plain lock must mint a new PluckId and emit acquired=true"
+            );
         }
-        assert!(saw_renew, "confirmed re-pick after sustained plain lock must mint a new PluckId and emit acquired=true");
     }
 
     #[test]
@@ -1101,13 +1108,28 @@ mod tests {
         let mut tracker = Tracker::new(0.0012);
         let mut power = [0.; 513];
         add(&mut power, 5, 0.16); // E4
+        let mut saw_d3 = false;
         for n in 0..48 {
             if n == 18 {
                 add(&mut power, 2, 0.04); // quieter D3 transfer
             }
-            tracker.process(hop(&power), |_| false);
+            let d = tracker.process(hop(&power), |_| false);
+            if n >= 28 && matches!(d, Decision::Locked { index: 2, .. }) {
+                saw_d3 = true;
+            }
         }
-        // D3 stops; strong fundamental-only E4 stroke (bin 56 ≈ 328 Hz) must recover.
+        assert!(saw_d3, "quieter D3 transfer must acquire before stopping D3");
+        // Stop D3; the lingering E4 tail must stay suppressed while residual holds.
+        power.fill(0.0);
+        add(&mut power, 5, 0.16);
+        for _ in 0..21 {
+            let d = tracker.process(hop(&power), |_| false);
+            assert!(
+                !matches!(d, Decision::Locked { .. }),
+                "stopped D3 must suppress E4 tail: {d:?}"
+            );
+        }
+        // Strong fundamental-only E4 stroke (bin 56 ≈ 328 Hz) must recover.
         power.fill(0.0);
         power[56] = 1.0;
         let mut recovered = false;

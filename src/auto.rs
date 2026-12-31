@@ -1053,4 +1053,135 @@ mod tests {
             "10th stable hop at 414.5 Hz must dispute capo"
         );
     }
+
+    #[test]
+    fn mixed_spectrum_challenger_requires_10_stable_obs_hz_hops_for_capo_and_survey() {
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+
+        // (a) Before capo confirmation (E2, A2, G3, D3 settled), 2 mixed hops with E2
+        // sub-harmonic bleed + 8 clean E4 hops must NOT confirm the 5th capo vote yet.
+        let mut tuner_a = AutoTuner::new(0.0012);
+        for &i in &[0usize, 1, 3, 2] {
+            pluck(&mut tuner_a, base, base[i], None, false);
+        }
+        assert_eq!(tuner_a.detected_capo(), None);
+        let mut mixed_a = [0.0; 513];
+        mixed_a[100] = 1.0;
+        mixed_a[25] = 0.1225;
+        let mut clean_a = [0.0; 513];
+        clean_a[100] = 1.0;
+        let bin_hz_a = targets[5] / 100.0;
+        for _ in 0..2 {
+            tuner_a.process(
+                Hop {
+                    power: &mixed_a,
+                    bin_hz: bin_hz_a,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        for _ in 0..8 {
+            tuner_a.process(
+                Hop {
+                    power: &clean_a,
+                    bin_hz: bin_hz_a,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        assert_eq!(
+            tuner_a.detected_capo(),
+            None,
+            "5th capo vote must require 10 consecutive stable obs_hz hops"
+        );
+        for _ in 0..2 {
+            tuner_a.process(
+                Hop {
+                    power: &clean_a,
+                    bin_hz: bin_hz_a,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        assert_eq!(tuner_a.detected_capo(), Some(0));
+
+        // (b) Open guitar confirmed with first 5 strings (E2, A2, D3, G3, B3),
+        // bin_hz = 5.5, 2 mixed hops (power[20]=0.0625, power[60]=1) + 8 clean 330 Hz hops
+        // must NOT create the E4 Survey reading yet.
+        let mut tuner_b = AutoTuner::new(0.0012);
+        for &i in &[0usize, 1, 2, 3, 4] {
+            pluck(&mut tuner_b, base, base[i], None, false);
+        }
+        assert_eq!(tuner_b.detected_capo(), Some(0));
+        assert_eq!(tuner_b.string_cents(5), None);
+        let mut mixed_b = [0.0; 513];
+        mixed_b[20] = 0.0625;
+        mixed_b[60] = 1.0;
+        let mut clean_b = [0.0; 513];
+        clean_b[60] = 1.0;
+        for _ in 0..2 {
+            tuner_b.process(
+                Hop {
+                    power: &mixed_b,
+                    bin_hz: 5.5,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        for _ in 0..8 {
+            tuner_b.process(
+                Hop {
+                    power: &clean_b,
+                    bin_hz: 5.5,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        assert_eq!(
+            tuner_b.string_cents(5),
+            None,
+            "E4 Survey reading must require 10 consecutive stable 330 Hz obs_hz hops"
+        );
+        for _ in 0..2 {
+            tuner_b.process(
+                Hop {
+                    power: &clean_b,
+                    bin_hz: 5.5,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
+        assert!(tuner_b.string_cents(5).is_some());
+    }
 }
