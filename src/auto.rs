@@ -154,7 +154,7 @@ impl<const N: usize> AutoTuner<N> {
                 (p.primary / upper - 1.).abs() < 0.012 && !p.supports_lower(hz, upper)
             }) && (previous / upper - 1.).abs() < 0.012
         };
-        let note = note.filter(|n| {
+        let mut note = note.filter(|n| {
             let continuing = ringing.is_some_and(|p| (n.hz / p - 1.).abs() < 0.012)
                 && last
                     .as_ref()
@@ -189,15 +189,18 @@ impl<const N: usize> AutoTuner<N> {
                 hz
             }
         });
-        // B1 (S1): keep Sources' clean h.min(4.0 / h) residual-filtered pitch intact
-        // on masked Sources-owned notes rather than blending with raw `hz` (which
-        // may carry ringing residual peaks such as B3 at 3 * E2).
-        if let Some(n) = note.as_ref() {
+        // Once the string is identified, fuse agreeing estimates before
+        // smoothing. Keep the raw peak separate for independent capo votes.
+        // (Narrowed B1a keeps the 0.5 blend: dropping it regressed provenance 3->11
+        // and 3914 FreePats E4->A2 -30; residual collision exclusion stays in source.rs.)
+        if let Some(n) = note.as_mut() {
             if self.tracker.sources.owner() == Some(n.index)
-                && self.tracker.sources.masked_age().is_some()
-                && Self::offset(n.hz, self.survey.base[n.index] * scale).is_some()
+                && Self::offset(hz, self.survey.base[n.index] * scale).is_some()
             {
-                hz = n.hz;
+                if (n.hz / hz - 1.).abs() < 0.012 {
+                    hz = (n.hz + hz) * 0.5;
+                }
+                n.hz = hz;
             }
         }
         // Select target matching AD's exact gating & pre-capo provisional slot persistence.

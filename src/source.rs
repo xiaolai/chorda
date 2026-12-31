@@ -254,7 +254,6 @@ impl Sources {
             index,
             ..Note::default()
         };
-        let mut weight = 0.0;
         for (j, p) in families[index].iter().enumerate() {
             if voice.mask & (1 << j) == 0 || p.amp <= gate * 0.25 {
                 continue;
@@ -262,8 +261,9 @@ impl Sources {
             if voice.frames >= 3 && (p.hz / reference - 1.).abs() > 0.012 {
                 continue;
             }
-            // B1 (S1): Exclude harmonics (h >= 2 ONLY — NEVER h = 1, e.g. E4 = 4*E2!)
+            // B1a (narrowed S1): Exclude harmonics (h >= 2 ONLY — NEVER h = 1, e.g. E4 = 4*E2!)
             // colliding within ±3.2% of a ringing residual string's fundamental.
+            // Keeps p.amp weighting so h.min(4/h) does not perturb Kyster E2->E4 -30.
             let h = (j + 1) as f64;
             if j >= 1 {
                 let partial_hz = p.hz * h;
@@ -275,10 +275,8 @@ impl Sources {
                     continue;
                 }
             }
-            // Match Tracker::measure / pitch.rs inharmonicity weighting.
-            let w = p.amp * h.min(4.0 / h);
-            note.hz += w * p.hz;
-            weight += w;
+            note.hz += p.amp * p.hz;
+            note.score += p.amp;
             note.count += 1;
             note.amplitude = note.amplitude.max(p.amp);
         }
@@ -291,8 +289,7 @@ impl Sources {
             self.voice = None;
             return None;
         }
-        note.hz /= weight;
-        note.score = best.score.max(weight);
+        note.hz /= note.score;
         // A still-ringing open string can be a partial of this note.
         // Never reintroduce its peak via the full-spectrum estimate.
         if best.index == index
@@ -334,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_excludes_residual_partial_only_for_h_ge_2_and_weights_inharmonicity() {
+    fn b1a_excludes_residual_partial_only_for_h_ge_2() {
         let e2_flat = TARGETS[0] * 2.0_f64.powf(-30.0 / 1200.0);
         let mut s = Sources {
             residual: 1 << 4, // ringing B3 colliding with E2's h=3
@@ -397,41 +394,5 @@ mod tests {
                 &e4_best,
             )
             .is_some());
-
-        // Verify h.min(4.0 / h) weighting with best.hz > 0.6% away (kills M7).
-        let mut s_w = Sources {
-            voice: Some(Voice {
-                id: PluckId(1),
-                index: 0,
-                mask: 0b1011,
-                hz: TARGETS[0],
-                frames: 5,
-                masked: true,
-            }),
-            ..Default::default()
-        };
-        let e2_w_best = Note {
-            index: 0,
-            hz: TARGETS[0] * 2.0_f64.powf(20.0 / 1200.0),
-            score: 1.0,
-            count: 3,
-            amplitude: 0.12,
-        };
-        let w_peaks = [
-            peak(TARGETS[0], 0.10),
-            peak(TARGETS[0] * 2.0, 0.10),
-            peak(TARGETS[0] * 4.0 * 2.0_f64.powf(12.0 / 1200.0), 0.10),
-        ];
-        let w_out = s_w
-            .follow(
-                &w_peaks,
-                &TARGETS,
-                0.004,
-                (PluckId(6), Some((0, TARGETS[0] as f32))),
-                &e2_w_best,
-            )
-            .expect("weighted E2 must remain tracked");
-        let w_cents = (w_out.hz / TARGETS[0]).log2() * 1200.0;
-        assert!((w_cents - 3.0).abs() < 0.2, "expected ~3.0¢, got {w_cents:.2}¢");
     }
 }
