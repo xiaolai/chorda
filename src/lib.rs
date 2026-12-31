@@ -193,6 +193,7 @@ pub(crate) struct StepOutcome {
     pub(crate) held: u8,
     pub(crate) settlement: Settlement,
     pub(crate) acquired: bool,
+    pub(crate) challenger_active: bool,
     pub(crate) wrong_string: Option<usize>,
 }
 
@@ -534,6 +535,7 @@ impl Tracker {
             held: active.held,
             settlement: active.settlement,
             acquired: false,
+            challenger_active: true,
             wrong_string: None,
         }
     }
@@ -548,6 +550,7 @@ impl Tracker {
             held: p.held,
             settlement: p.settlement,
             acquired,
+            challenger_active: false,
             wrong_string,
         }
     }
@@ -562,6 +565,7 @@ impl Tracker {
             held: 0,
             settlement: p.settlement,
             acquired: false,
+            challenger_active: false,
             wrong_string: Some(target),
         }
     }

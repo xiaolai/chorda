@@ -224,7 +224,8 @@ impl<const N: usize> AutoTuner<N> {
         }
         // Monotonic settlement via `held >= SETTLED` (never `== SETTLED`) so a
         // transient `Sources` voting window can never permanently drop history writes.
-        if !voting && manual_string.is_none() {
+        // Never run observe/refine/retune on an isolated challenger hop.
+        if !voting && !outcome.challenger_active && manual_string.is_none() {
             if outcome.held >= SETTLED && !outcome.settlement.is_settled() {
                 if let Some(tick) = self
                     .survey
@@ -256,7 +257,7 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.reattribute_active(outcome.id, mapped);
             outcome.slot = mapped;
             outcome.settlement.reattribute_slot(mapped);
-        } else if outcome.settlement.is_settled() {
+        } else if !outcome.challenger_active && outcome.settlement.is_settled() {
             self.survey.reattribute_by_id(outcome.id, outcome.slot);
         }
         let new_scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
@@ -811,6 +812,49 @@ mod tests {
             tuner.tracker.active().unwrap().settlement,
             Settlement::Refined { refinements: 1, retuned: false, .. }
         ));
+        tuner.survey.assert_single_record_invariants();
+    }
+
+    #[test]
+    fn inv_challenger_hop_never_commits_under_active_id() {
+        // Active is Unsettled with held >= 10 (e.g., blocked by voting).
+        // A 1-hop competing foreign pitch enters challenger and MUST NOT call
+        // Survey::commit_settled with the competing pitch under active.id.
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+        let mut tuner = AutoTuner::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(0));
+        let e4 = targets[5] * 2.0_f64.powf(30.0 / 1200.0);
+        feed(&mut tuner, base, [e4; 9], None, false);
+        let out = tuner.tracker.advance(Some(5), e4, false);
+        assert_eq!(out.held, 10);
+        assert!(!out.settlement.is_settled());
+        let active_id = out.id;
+        // Send 1 hop of a foreign pitch (F#2 = MIDI 42, > 1.2% away from E4).
+        let foreign = tuning::frequencies([42], 440.0)[0];
+        let mut power = [0.0; 513];
+        power[80] = 1.0;
+        power[160] = 0.5;
+        let d = tuner.process(
+            Hop {
+                power: &power,
+                bin_hz: foreign / 80.0,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        assert_eq!(d, Decision::Identifying);
+        assert_eq!(tuner.detected_capo(), Some(0), "challenger hop must not dispute capo");
+        assert_eq!(tuner.tracker.active().unwrap().id, active_id);
+        assert!(!tuner.tracker.active().unwrap().settlement.is_settled());
+        assert!(tuner.tracker.challenger().is_some());
         tuner.survey.assert_single_record_invariants();
     }
 }
