@@ -1130,6 +1130,18 @@ mod tests {
         assert_eq!(moved.held, 1);
         assert!(moved.settlement.is_settled());
 
+        // Also verify an unsettled Locked active keeps phase == Locked on a 1-hop challenger (kills M15).
+        let mut unsettled = Tracker::new(0.0012);
+        for _ in 0..4 {
+            unsettled.begin(None);
+            unsettled.advance(Some(2), 146.8, 146.8, false, false);
+        }
+        assert_eq!(unsettled.active().unwrap().phase, PluckPhase::Locked);
+        unsettled.begin(None);
+        let chall = unsettled.advance(Some(0), 82.4, 82.4, false, false);
+        assert_eq!(chall.phase, PluckPhase::Acquiring { hops: 1 });
+        assert_eq!(unsettled.active().unwrap().phase, PluckPhase::Locked);
+
         let d = tracker.project_decision(out, &targets, 4.0, false);
         assert!(matches!(d, Decision::Locked { index: 2, acquired: false, .. }));
     }
