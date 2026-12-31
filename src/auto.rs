@@ -309,7 +309,9 @@ impl<const N: usize> AutoTuner<N> {
                 return Decision::Identifying;
             }
             GateKind::AttackWait => {
-                self.tracker.clear_live_lock(false);
+                if !outcome.challenger_active {
+                    self.tracker.clear_live_lock(false);
+                }
                 return Decision::Identifying;
             }
             GateKind::TooFar => {
@@ -1331,5 +1333,74 @@ mod tests {
         assert_eq!(active.smoothed_hz, None);
         assert_eq!(active.held, 3);
         assert!(tuner.tracker.challenger().is_none());
+    }
+
+    #[test]
+    fn attack_wait_chime_challenger_preserves_established_e4_lock() {
+        let base = tuning::GUITAR;
+        let targets = tuning::frequencies(base, 440.0);
+        let bin_hz = 48000.0 / 8192.0;
+        let mut tuner = AutoTuner::new(0.0012);
+        let mut chime = [0.0; 513];
+        chime[179] = 1.0;
+        chime[358] = 0.5;
+        let mut e4 = [0.0; 513];
+        e4[56] = 1.0;
+        e4[112] = 0.5;
+        let step = |t: &mut AutoTuner<6>, p: &[f64; 513]| {
+            t.process(
+                Hop {
+                    power: p,
+                    bin_hz,
+                    rms: 0.1,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            )
+        };
+        assert_eq!(step(&mut tuner, &chime), Decision::Identifying);
+        let mut locked = Decision::Silent;
+        for _ in 0..12 {
+            locked = step(&mut tuner, &e4);
+        }
+        assert!(matches!(locked, Decision::Locked { index: 5, .. }), "got {locked:?}");
+        let orig_id = tuner.tracker.active().unwrap().id;
+        let orig_smoothed = tuner.tracker.active().unwrap().smoothed_hz;
+        assert_eq!(step(&mut tuner, &chime), Decision::Identifying);
+        assert_eq!(tuner.tracker.active().unwrap().phase, PluckPhase::Locked);
+        assert_eq!(tuner.tracker.active().unwrap().smoothed_hz, orig_smoothed);
+        let resumed = step(&mut tuner, &e4);
+        assert!(
+            matches!(resumed, Decision::Locked { index: 5, acquired: false, .. }),
+            "expected immediate E4 lock resumption after 1-hop chime AttackWait, got {resumed:?}"
+        );
+        assert_eq!(tuner.tracker.active().unwrap().id, orig_id);
+    }
+
+    #[test]
+    fn smoothing_lag_does_not_retire_returning_pluck() {
+        let base = tuning::UKULELE;
+        for seq in [
+            vec![444.0, 330.0, 330.0, 448.0],
+            vec![444.0, 392.0, 448.0],
+        ] {
+            let mut tuner = AutoTuner::new(0.0012);
+            let locked = feed(&mut tuner, base, [440.0; 12], None, false);
+            assert!(matches!(locked, Decision::Locked { index: 3, .. }), "got {locked:?}");
+            let orig_id = tuner.tracker.active().unwrap().id;
+            for (i, hz) in seq.iter().enumerate() {
+                let d = feed(&mut tuner, base, [*hz], None, false);
+                if i + 1 == seq.len() {
+                    assert!(
+                        matches!(d, Decision::Locked { index: 3, acquired: false, .. }),
+                        "seq {seq:?}: returning {hz} Hz must resume original PluckId immediately, got {d:?}"
+                    );
+                    assert_eq!(tuner.tracker.active().unwrap().id, orig_id);
+                }
+            }
+        }
     }
 }

@@ -302,11 +302,8 @@ impl Sources {
                 self.voice = None;
                 return None;
             }
-            // Only an actually competing source needs to stay excluded
-            // across subsequent strokes.
-            if self.masked_age().is_none() {
-                self.residual = 0;
-            }
+            // Keep active residual masks across an unconfirmed non-tail
+            // transient (silence/release and confirmed re-attacks clear them).
             self.voice = None;
             return None;
         }
@@ -373,15 +370,16 @@ impl Sources {
         note.hz /= note.score;
         // A still-ringing open string can be a partial of this note.
         // Never reintroduce its peak via the full-spectrum estimate.
+        let residual_collides = targets.iter().enumerate().any(|(slot, &hz)| {
+            let h = (hz / note.hz).round();
+            slot != index
+                && residual & (1 << slot) != 0
+                && h >= 2.
+                && (hz / (h * note.hz) - 1.).abs() < 0.032
+        });
         if best.index == index
             && voice.mask & 1 != 0
-            && !targets.iter().enumerate().any(|(slot, &hz)| {
-                let h = (hz / note.hz).round();
-                slot != index
-                    && residual & (1 << slot) != 0
-                    && h >= 2.
-                    && (hz / (h * note.hz) - 1.).abs() < 0.032
-            })
+            && !residual_collides
             && (best.hz / note.hz - 1.).abs() < 0.006
         {
             note.hz = best.hz;
@@ -389,7 +387,7 @@ impl Sources {
         voice.hz = note.hz;
         voice.frames = voice.frames.saturating_add(1);
         if !voice.masked && best.index == index {
-            return None;
+            return (residual != 0 && residual_collides).then_some(note);
         }
         if !voice.masked && voice.frames > 20 {
             self.voice = None;
@@ -499,7 +497,7 @@ mod tests {
             amplitude: 0.15,
         };
         let e4_peaks = [peak(TARGETS[5], 0.15), peak(TARGETS[5] * 2.0, 0.08)];
-        assert!(s2
+        let e4_note = s2
             .follow(
                 &e4_peaks,
                 &TARGETS,
@@ -507,7 +505,9 @@ mod tests {
                 (PluckId(6), Some((5, TARGETS[5] as f32))),
                 &e4_best,
             )
-            .is_some());
+            .expect("E4 h=1 must survive residual E2");
+        assert_eq!(e4_note.count, 2);
+        assert!((e4_note.hz - TARGETS[5]).abs() < 1e-6);
     }
 
     #[test]
@@ -675,6 +675,51 @@ mod tests {
         assert!(
             s_tail.is_tail(4),
             "harmonic-only tail of residual E2 must still blacklist B3"
+        );
+    }
+
+    #[test]
+    fn unmasked_handoff_returns_residual_filtered_estimate_when_best_collides() {
+        let e2_m7 = TARGETS[0] * 2.0_f64.powf(-7.0 / 1200.0);
+        let b3_p10 = TARGETS[4] * 2.0_f64.powf(10.0 / 1200.0);
+        let mut s = Sources {
+            residual: 1 << 4, // ringing B3 colliding with E2's h=3
+            voice: Some(Voice {
+                id: PluckId(1),
+                index: 0,
+                mask: 0b1111,
+                hz: e2_m7,
+                frames: 5,
+                masked: false,
+            }),
+            ..Default::default()
+        };
+        let contaminated_best = Note {
+            index: 0,
+            hz: TARGETS[0] * 2.0_f64.powf(-1.85 / 1200.0),
+            score: 1.0,
+            count: 3,
+            amplitude: 0.16,
+        };
+        let peaks = [
+            peak(e2_m7, 0.16),
+            peak(e2_m7 * 2.0, 0.09),
+            peak(b3_p10, 0.12),
+            peak(e2_m7 * 4.0, 0.04),
+        ];
+        let filtered = s
+            .follow(
+                &peaks,
+                &TARGETS,
+                0.004,
+                (PluckId(10), Some((0, e2_m7 as f32))),
+                &contaminated_best,
+            )
+            .expect("unmasked E2 colliding with residual B3 must return filtered estimate");
+        let cents = 1200.0 * (filtered.hz / TARGETS[0]).log2();
+        assert!(
+            (cents - (-7.0)).abs() < 2.0,
+            "expected filtered E2 within 2c of -7c, got {cents:.2}c"
         );
     }
 }

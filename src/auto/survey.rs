@@ -13,6 +13,8 @@ struct SettledRecord {
     hz: f64,
     // Keep the unconditioned peak when continuity preferred a harmonic.
     alternative: Option<f64>,
+    // Once retuned after a real pitch turn, never reopen initial refinement/dispute.
+    retuned: bool,
 }
 
 pub(super) struct Survey<const N: usize> {
@@ -136,6 +138,7 @@ impl<const N: usize> Survey<N> {
             tick: self.tick,
             hz,
             alternative: (hz != primary).then_some(primary),
+            retuned: false,
         });
         self.votes[N - 1] = Some(idx);
         self.resolve(idx);
@@ -155,7 +158,7 @@ impl<const N: usize> Survey<N> {
             return false;
         };
         let age = self.tick - rec.tick;
-        if age <= 10 && (hz / rec.hz - 1.).abs() < 0.01 {
+        if age <= 10 && !rec.retuned && (hz / rec.hz - 1.).abs() < 0.01 {
             rec.hz += (hz - rec.hz) / (age + 1) as f64;
             self.resolve(idx);
             return true;
@@ -179,6 +182,7 @@ impl<const N: usize> Survey<N> {
         if (hz / rec.hz - 1.).abs() < 0.032 {
             rec.hz = hz;
             rec.tick = self.tick;
+            rec.retuned = true;
             return true;
         }
         false
@@ -553,11 +557,43 @@ mod tests {
         }
         assert!(survey.retune_by_id(p1_id, hz_p59));
         survey.reattribute_by_id(p1_id, Some(2));
+        assert_eq!(survey.cents(1, 0), None);
         let slot2 = survey.cents(2, 0).expect("newer reading must survive on occupied slot 2");
         assert!(
             (slot2 - (-41.0)).abs() < 0.1,
             "expected newer -41¢ reading on slot 2, got {slot2}"
         );
+        survey.assert_single_record_invariants();
+    }
+
+    #[test]
+    fn post_retune_refinement_does_not_dispute_capo_or_discard_reading() {
+        let mut survey = Survey::new();
+        let freqs = tuning::frequencies(tuning::UKULELE, 440.0);
+        survey.base = freqs;
+        // Confirm capo 0 on ukulele: C4(1), E4(2), A4(3), then G4(0) at +40¢.
+        for (seq, &i) in [1usize, 2, 3].iter().enumerate() {
+            survey.tick(None);
+            survey.commit_settled(PluckId(seq as u64 + 1), freqs[i], freqs[i]);
+        }
+        let g4_p40 = freqs[0] * 2.0_f64.powf(40.0 / 1200.0);
+        let g4_p59 = freqs[0] * 2.0_f64.powf(59.0 / 1200.0);
+        survey.tick(None);
+        survey.commit_settled(PluckId(10), g4_p40, g4_p40);
+        assert_eq!(survey.confirmed, Some(0));
+        for _ in 0..10 {
+            survey.tick(None);
+        }
+        assert!(survey.retune_by_id(PluckId(10), g4_p59));
+        // Next unchanged hops must NOT reopen initial refinement or dispute capo.
+        for _ in 0..2 {
+            survey.tick(None);
+            assert!(!survey.refine_by_id(PluckId(10), g4_p59));
+            assert_eq!(survey.confirmed, Some(0));
+            assert_eq!(survey.disputed, None);
+            let c = survey.cents(0, 0).expect("retuned G4 reading must stay intact");
+            assert!((c - 59.0).abs() < 0.05, "expected +59¢, got {c}");
+        }
         survey.assert_single_record_invariants();
     }
 }

@@ -456,15 +456,13 @@ impl Tracker {
             return self.stage_challenger(p, slot, hz, obs_hz, Some(hid), suppress_lock);
         }
 
-        let ref_hz = p.smoothed_hz.map_or(p.hz, f64::from);
-        let delta = (hz / ref_hz - 1.0).abs();
         let raw_delta = (hz / p.hz - 1.0).abs();
         let obs_jump = check_obs_jump
             && (obs_hz / p.obs_hz - 1.0).abs() >= 0.012
             && (hz / obs_hz - 1.0).abs() >= 0.012;
         let manual_retarget =
             manual_string.is_some_and(|target| slot != p.slot && slot != Some(target));
-        if delta < 0.012 && raw_delta < 0.012 && !obs_jump && !manual_retarget {
+        if raw_delta < 0.012 && !obs_jump && !manual_retarget {
             // Continuous pitch trajectory: drop any transient challenger and keep `active.id`.
             self.challenger = None;
             self.miss_streak = 0;
@@ -1209,6 +1207,38 @@ mod tests {
             assert!(
                 !matches!(d, Decision::Locked { .. }),
                 "unchanged E4 tail must stay suppressed after D3 fades and stops (hop {i}): {d:?}"
+            );
+        }
+
+        // Same scenario with an unrelated 1-hop A2 transient (bin 19, 0.10) during D3 fade:
+        // the transient must NOT wipe E4's residual suppression mask.
+        let mut t2 = Tracker::new(0.0012);
+        let mut p2 = [0.0; 513];
+        p2[56] = 0.04 * 0.04;
+        for _ in 0..18 {
+            t2.process(hop(&p2), |_| false);
+        }
+        p2[25] = 0.16 * 0.16;
+        p2[50] = 0.08 * 0.08;
+        let mut saw_d3_2 = false;
+        for _ in 0..30 {
+            if matches!(t2.process(hop(&p2), |_| false), Decision::Locked { index: 2, .. }) {
+                saw_d3_2 = true;
+            }
+        }
+        assert!(saw_d3_2, "D3 must acquire before fade+transient");
+        p2[25] = 0.01 * 0.01;
+        p2[50] = 0.005 * 0.005;
+        p2[19] = 0.10 * 0.10; // 1-hop unrelated A2 transient
+        t2.process(hop(&p2), |_| false);
+        p2[19] = 0.0;
+        p2[25] = 0.0;
+        p2[50] = 0.0;
+        for i in 0..10 {
+            let d = t2.process(hop(&p2), |_| false);
+            assert!(
+                !matches!(d, Decision::Locked { .. }),
+                "1-hop A2 transient must not clear E4 residual mask (hop {i}): {d:?}"
             );
         }
     }
