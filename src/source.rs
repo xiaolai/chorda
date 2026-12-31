@@ -164,12 +164,48 @@ impl Sources {
                 a.masks[i] |= mask;
             }
             if a.frames == 4 {
-                let (i, score) = a
+                // B2: Incumbent-only harmonic-family inhibition. Redirect a winning
+                // 2x..=4x candidate back to `a.previous` (NEVER arbitrary other strings)
+                // when `low_h1` is rising or dominant with `cand` riding `h=3`, preventing
+                // 3*E2≈B3 / 3*A2≈E4 self-theft without hijacking genuine transfers from
+                // decaying E2 to newly plucked A2/D3/G3/B3/E4.
+                let harmonic_alias_root = |cand: usize| -> Option<usize> {
+                    let low = a.previous;
+                    if low == cand {
+                        return None;
+                    }
+                    let ratio = targets[cand] / targets[low];
+                    let mult = ratio.round();
+                    if !(2.0..=4.0).contains(&mult) || (ratio / mult - 1.).abs() >= 0.032 {
+                        return None;
+                    }
+                    let low_h1 = families[low][0];
+                    let cand_h1 = families[cand][0];
+                    if low_h1.amp <= gate {
+                        return None;
+                    }
+                    let cand_has_h3 =
+                        a.masks[cand] & 0b0100 != 0 && families[cand][2].amp > gate;
+                    let low_h1_rising = low_h1.rise > contrast || a.masks[low] & 1 != 0;
+                    let lower_mask = (1u8 << (mult as u8 - 1)) - 1;
+                    let low_overtone_theft = low_h1.amp >= cand_h1.amp
+                        && ((a.votes[low] >= a.votes[cand] * 0.5
+                            && a.masks[low] & lower_mask != 0)
+                            || (cand_has_h3 && a.level < self.level * 0.85 && a.votes[low] > 0.0));
+                    let direct_alias =
+                        low_h1_rising && (!cand_has_h3 || low_h1.amp >= cand_h1.amp);
+                    (direct_alias || low_overtone_theft).then_some(low)
+                };
+                let (top_i, top_score) = a
                     .votes
                     .iter()
                     .enumerate()
                     .max_by(|x, y| x.1.total_cmp(y.1))
                     .unwrap();
+                let (i, score) = match harmonic_alias_root(top_i) {
+                    Some(root) => (root, &a.votes[root]),
+                    None => (top_i, top_score),
+                };
                 let remains = families[a.previous]
                     .iter()
                     .any(|q| q.amp > gate && q.rise < 0.);
@@ -394,5 +430,96 @@ mod tests {
                 &e4_best,
             )
             .is_some());
+    }
+
+    #[test]
+    fn b2_incumbent_only_alias_blocks_b3_theft_and_allows_new_b3() {
+        // Case 1: re-picked E2 (9631 51.620s shape) where 3*E2≈B3 wins attack votes.
+        let mut s = Sources::default();
+        let e2 = TARGETS[0];
+        let b3 = TARGETS[4];
+        let best_e2 = Note {
+            index: 0,
+            hz: e2,
+            score: 1.0,
+            count: 3,
+            amplitude: 0.14,
+        };
+        for t in 1..=10 {
+            let decay = [
+                peak(e2, 0.11),
+                peak(e2 * 2.0, 0.05),
+                peak(e2 * 3.0, 0.03),
+                peak(e2 * 6.0, 0.005),
+            ];
+            s.follow(
+                &decay,
+                &TARGETS,
+                0.004,
+                (PluckId(t), Some((0, e2 as f32))),
+                &best_e2,
+            );
+        }
+        for t in 11..=16 {
+            let repick = [
+                peak(e2, 0.13),
+                peak(e2 * 2.0, 0.11),
+                peak(e2 * 3.0, 0.12),
+                peak(e2 * 6.0, 0.08),
+            ];
+            s.follow(
+                &repick,
+                &TARGETS,
+                0.004,
+                (PluckId(t), Some((0, e2 as f32))),
+                &best_e2,
+            );
+        }
+        assert!(!s.is_tail(0), "re-picked E2 must never be blacklisted by B3 alias");
+        assert_ne!(s.owner(), Some(4), "B3 alias must never steal E2");
+
+        // Case 2: genuine new B3 over decaying E2 (harley 0->4 -6dB shape).
+        let mut s2 = Sources::default();
+        let best_e2_d = Note {
+            index: 0,
+            hz: e2,
+            score: 1.0,
+            count: 3,
+            amplitude: 0.09,
+        };
+        let best_b3 = Note {
+            index: 4,
+            hz: b3,
+            score: 1.0,
+            count: 2,
+            amplitude: 0.07,
+        };
+        for t in 1..=10 {
+            let ringing = [peak(e2, 0.08), peak(e2 * 2.0, 0.04), peak(e2 * 3.0, 0.015)];
+            s2.follow(
+                &ringing,
+                &TARGETS,
+                0.004,
+                (PluckId(t), Some((0, e2 as f32))),
+                &best_e2_d,
+            );
+        }
+        for t in 11..=16 {
+            let mix = [
+                peak(e2, 0.06),
+                peak(e2 * 2.0, 0.07),
+                peak(b3, 0.055),
+                peak(b3 * 4.0, 0.08),
+            ];
+            s2.follow(
+                &mix,
+                &TARGETS,
+                0.004,
+                (PluckId(t), Some((0, e2 as f32))),
+                &best_b3,
+            );
+        }
+        assert_eq!(s2.owner(), Some(4), "genuine new B3 must not be redirected to E2");
+        assert!(!s2.is_tail(4), "new B3 must not be marked residual");
     }
 }
