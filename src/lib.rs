@@ -593,14 +593,23 @@ impl Tracker {
         }
         cand.hops = cand.hops.min(2);
         self.challenger = Some(cand);
+        // Live lock identity (`id`, `slot`, `hz`, `smoothed_hz`, `phase`, `settlement`)
+        // stays untouched on a 1..=2 hop challenger. If `active` is not yet settled,
+        // reset its consecutive-stability `held` counter so flickering octave aliases
+        // (e.g. 2*f0 <-> f0) cannot accumulate 10 hops and falsely dispute Survey.
+        let mut active_out = active;
+        if !active_out.settlement.is_settled() {
+            active_out.held = 0;
+            self.active = Some(active_out);
+        }
         StepOutcome {
-            id: active.id,
-            origin: active.origin,
+            id: active_out.id,
+            origin: active_out.origin,
             phase: PluckPhase::Acquiring { hops: cand.hops },
-            slot: active.slot,
-            smoothed_hz: active.smoothed_hz.map(f64::from),
-            held: active.held,
-            settlement: active.settlement,
+            slot: active_out.slot,
+            smoothed_hz: active_out.smoothed_hz.map(f64::from),
+            held: active_out.held,
+            settlement: active_out.settlement,
             acquired: false,
             challenger_active: true,
             wrong_string: None,
