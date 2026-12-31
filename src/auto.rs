@@ -255,10 +255,42 @@ impl<const N: usize> AutoTuner<N> {
         self.pitch = Some(observation);
         if self.capo() != fret {
             // A remapped target ends the live lock, not the pluck identity or
-            // monotonic settlement receipt.
+            // monotonic settlement receipt. Start hop 1 of acquisition against
+            // the newly confirmed fret on this same hop (matching AD timing).
             self.tracker.reattribute_active(outcome.id, None);
             self.tracker.clear_live_lock(true);
             self.tracker.sources = Default::default();
+            let new_scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
+            for t in &mut hop.targets_hz {
+                *t *= new_scale;
+            }
+            let (new_slot, new_hz, new_sup, new_gate) = self.select_target(
+                &hop.targets_hz,
+                None,
+                hz,
+                0.0,
+                hop.power,
+                hop.bin_hz,
+                manual_string,
+                sustaining,
+                None,
+            );
+            if new_gate == GateKind::Normal && !new_sup {
+                let saved_held = self.tracker.active.map(|p| p.held);
+                let remapped = self.tracker.advance(new_slot, new_hz, hz, false, false);
+                if let (Some(p), Some(h)) = (self.tracker.active.as_mut(), saved_held) {
+                    p.held = h;
+                }
+                if let Some(target) = remapped.wrong_string {
+                    return Decision::WrongString { target };
+                }
+                return self.tracker.project_decision(
+                    remapped,
+                    &hop.targets_hz,
+                    hop.tolerance_cents,
+                    false,
+                );
+            }
             return Decision::Identifying;
         }
         if !outcome.challenger_active && outcome.settlement.is_settled() {
