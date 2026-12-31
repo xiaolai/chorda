@@ -404,9 +404,10 @@ impl Tracker {
         }
 
         let delta = (hz / p.hz - 1.0).abs();
+        let obs_jump = (obs_hz / p.obs_hz - 1.0).abs() >= 0.012 && (hz / obs_hz - 1.0).abs() >= 0.012;
         let manual_retarget =
             manual_string.is_some_and(|target| slot != p.slot && slot != Some(target));
-        if delta < 0.012 && !manual_retarget {
+        if delta < 0.012 && !obs_jump && !manual_retarget {
             // Continuous pitch trajectory: drop any transient challenger and keep `active.id`.
             self.challenger = None;
             let prev_obs_hz = p.obs_hz;
