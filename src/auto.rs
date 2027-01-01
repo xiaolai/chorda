@@ -109,7 +109,10 @@ impl<const N: usize> AutoTuner<N> {
 
     /// Independent current estimate, even when not near any open string.
     pub fn pitch_hz(&self) -> Option<f64> {
-        self.pitch.as_ref().map(|s| s.primary)
+        self.pitch
+            .as_ref()
+            .map(|s| s.primary)
+            .or_else(|| self.tracker.measurement.map(|m| m.hz))
     }
 
     /// Current adaptive noise-floor estimate (RMS).
@@ -169,7 +172,8 @@ impl<const N: usize> AutoTuner<N> {
             Err(rejected) => return rejected,
         };
         let hz = observation.primary;
-        if is_bleed(hz) {
+        let mut is_bleed = Some(is_bleed);
+        if self.auto_capo && is_bleed.take().is_some_and(|f| f(hz)) {
             self.tracker.release();
             return Decision::Muted;
         }
@@ -197,10 +201,14 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             None
         };
-        if note
+        if let Some(n) = note
             .as_ref()
-            .is_some_and(|n| self.tracker.sources.is_tail(n.index))
+            .filter(|n| self.tracker.sources.is_tail(n.index))
         {
+            if !self.auto_capo && is_bleed.take().is_some_and(|f| f(n.hz)) {
+                self.release();
+                return Decision::Muted;
+            }
             self.tracker.suppress_tail();
             self.pitch = Some(observation);
             return Decision::Identifying;
@@ -289,6 +297,10 @@ impl<const N: usize> AutoTuner<N> {
             sustaining,
             prior.and_then(|p| p.slot.map(|s| (s, p.hz))),
         );
+        if !self.auto_capo && is_bleed.take().is_some_and(|f| f(step_hz)) {
+            self.release();
+            return Decision::Muted;
+        }
         let voting = self.tracker.sources.voting();
         let mut outcome = self.tracker.advance(
             slot,
@@ -2099,5 +2111,95 @@ mod tests {
             (fixed_hz - e1).abs() < 1.0,
             "fixed mode low_target must use max_order=10 (got {fixed_hz} Hz, want {e1} Hz)"
         );
+    }
+
+    #[test]
+    fn auto_capo_below_36hz_enables_max_order_10() {
+        let base = tuning::BASS_5; // B0 = 30.87 Hz < 36.0 Hz
+        let targets = tuning::frequencies(base, 440.0);
+        let b0 = targets[0];
+        assert!(b0 < 36.0);
+        let (power, bin_hz, rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            48_000.0,
+            &[
+                (b0 * 7.0, 0.10),
+                (b0 * 8.0, 0.10),
+                (b0 * 9.0, 0.10),
+                (b0 * 10.0, 0.10),
+            ],
+            0,
+        );
+        let order6 = spectrum_in_range(&power, bin_hz, 0.004, 24.0, 1200.0, 6, false)
+            .expect("max_order=6 should still see an upper subharmonic");
+        assert!(
+            (order6.primary - b0).abs() > 10.0,
+            "test setup must require max_order > 6 to recover B0 (got {} Hz)",
+            order6.primary
+        );
+
+        let mut tuner = AutoTuner::<5>::new(0.0012);
+        tuner.process(
+            Hop {
+                power: &power,
+                bin_hz,
+                rms,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        let recovered = tuner
+            .pitch_hz()
+            .expect("auto_capo B0 < 36 Hz must recover missing fundamental");
+        assert!(
+            (recovered - b0).abs() < 1.0,
+            "auto_capo below 36 Hz must enable max_order=10 (got {recovered} Hz, want {b0} Hz)"
+        );
+    }
+
+    #[test]
+    fn new_fixed_bleed_checks_selected_g3_pitch_over_50hz_hum() {
+        let targets = tuning::frequencies(tuning::GUITAR, 440.0);
+        let g3 = targets[3]; // 195.998 Hz
+        let (power, bin_hz, rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            48_000.0,
+            &[(g3, 0.10), (50.0, 0.03)],
+            0,
+        );
+        let raw = spectrum_in_range(&power, bin_hz, 0.004, 24.0, 1200.0, 6, false)
+            .expect("spectrum must produce raw subharmonic");
+        assert!(
+            raw.primary < 60.0,
+            "precondition: raw spectrum estimate should be near 50 Hz hum, got {} Hz",
+            raw.primary
+        );
+
+        let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
+        let mut seen_hz = None;
+        let d = tuner.process(
+            Hop {
+                power: &power,
+                bin_hz,
+                rms,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |f| {
+                seen_hz = Some(f);
+                (f - 196.0).abs() < 5.0
+            },
+        );
+        let reported = seen_hz.expect("is_bleed must be called on non-silent hop");
+        assert!(
+            (reported - g3).abs() < 2.0,
+            "is_bleed must receive selected G3 (~{g3} Hz), got {reported} Hz"
+        );
+        assert_eq!(d, Decision::Muted);
+        assert_eq!(tuner.pitch_hz(), None);
+        assert!(tuner.tracker.active().is_none());
     }
 }
