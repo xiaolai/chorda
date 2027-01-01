@@ -1095,7 +1095,7 @@ impl Tracker {
                     if h as u8 % 2 == 1 {
                         odd_score += score;
                     }
-                    if h as u8 % 3 != 0 {
+                    if !(h as u8).is_multiple_of(3) {
                         non_mult3 = true;
                     }
                     note.count += 1;
