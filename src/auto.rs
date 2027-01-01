@@ -2082,7 +2082,7 @@ mod tests {
         let base = tuning::BASS; // E1 = 41.20 Hz >= 36.0 Hz
         let targets = tuning::frequencies(base, 440.0);
         let e1 = targets[0];
-        assert!(e1 >= 36.0 && e1 < 60.0);
+        assert!((36.0..60.0).contains(&e1));
         let bin_hz = 48_000.0 / 8192.0;
         let mut power = [0.0; 513];
         for h in 7..=10 {

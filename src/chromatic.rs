@@ -228,6 +228,7 @@ pub(crate) mod tests {
         hann_8192_spectrum_at(sample_rate, sines, 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         tuner: &mut Chromatic,
         power: &[f64; BINS + 1],

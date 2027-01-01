@@ -851,6 +851,147 @@ struct Note {
     amplitude: f64,
 }
 
+fn nearest_target_cents(targets: &[f64; 6], f: f64) -> f64 {
+    let mut best = f64::INFINITY;
+    for &t in targets {
+        let d = (f / t).log2().abs() * 1200.0;
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn psd_peak_near(psd: &[f64], df: f64, f0: f64) -> f64 {
+    if !f0.is_finite() || f0 <= 0.0 || !df.is_finite() || df <= 0.0 || psd.is_empty() {
+        return 0.0;
+    }
+    let est = f0 / df;
+    if !est.is_finite() || est < 0.0 || est >= psd.len() as f64 {
+        return 0.0;
+    }
+    let k_est = est.round() as usize;
+    let lo = k_est.saturating_sub(2);
+    let hi = (k_est + 2).min(psd.len() - 1);
+    let mut max_p = 0.0_f64;
+    for &v in &psd[lo..=hi] {
+        if v.is_finite() && v > max_p {
+            max_p = v;
+        }
+    }
+    max_p
+}
+
+fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
+    if !f0.is_finite()
+        || f0 < 23.0
+        || !df.is_finite()
+        || df <= 0.0
+        || !p2.is_finite()
+        || p2 <= 0.0
+        || psd.len() < 16
+    {
+        return false;
+    }
+    let in_mains_band = (46.0..=64.0).contains(&f0);
+    let mut odd_ok_count = 0u8;
+    let mut odd_power_sum = 0.0_f64;
+    let mut h3_ok = false;
+    let mut h5_ok = false;
+    let mut strong_h1 = false;
+    for (h, min_rel, tol_cents) in [(1usize, 1e-4_f64, 18.0_f64), (3, 5e-5, 18.0), (5, 2e-5, 25.0)] {
+        if h == 1 && in_mains_band {
+            continue;
+        }
+        let exp = h as f64 * f0;
+        let est = exp / df;
+        if !est.is_finite() || est < 3.0 || est > (psd.len() - 3) as f64 {
+            continue;
+        }
+        let k_est = est.round() as usize;
+        if k_est < 3 || k_est + 2 >= psd.len() {
+            continue;
+        }
+        let lo = k_est.saturating_sub(2);
+        let hi = (k_est + 2).min(psd.len() - 3);
+        let mut kb = lo;
+        for k in (lo + 1)..=hi {
+            if psd[k] > psd[kb] {
+                kb = k;
+            }
+        }
+        if kb < 2 {
+            continue;
+        }
+        let p = psd[kb];
+        if !p.is_finite()
+            || p <= 0.0
+            || p <= psd[kb - 1]
+            || p < psd[kb + 1]
+            || p <= psd[kb - 2]
+            || p <= psd[kb + 2]
+        {
+            continue;
+        }
+        let left = (psd[kb - 1] / p).max(1e-12).ln();
+        let right = (psd[kb + 1] / p).max(1e-12).ln();
+        let denom = left + right;
+        let offset = if denom.abs() > 1e-12 {
+            0.5 * (left - right) / denom
+        } else {
+            0.0
+        };
+        let f_peak = (kb as f64 + offset) * df;
+        if !f_peak.is_finite() || f_peak <= 0.0 {
+            continue;
+        }
+        let cents = (f_peak / exp).log2().abs() * 1200.0;
+        if !cents.is_finite() || cents > tol_cents {
+            continue;
+        }
+        let mut vals = [0.0_f64; 4];
+        let mut m = 0usize;
+        for off in [-4isize, -3, 3, 4] {
+            let idx = kb as isize + off;
+            if idx >= 0 && (idx as usize) < psd.len() {
+                let v = psd[idx as usize];
+                if v.is_finite() && v >= 0.0 {
+                    vals[m] = v;
+                    m += 1;
+                }
+            }
+        }
+        let nf = if m == 0 {
+            1e-18
+        } else {
+            vals[..m].sort_unstable_by(f64::total_cmp);
+            let med = if m % 2 == 1 {
+                vals[m / 2]
+            } else {
+                0.5 * (vals[m / 2 - 1] + vals[m / 2])
+            };
+            med.max(1e-18)
+        };
+        if p < nf * 10.0 || p < p2 * min_rel {
+            continue;
+        }
+        odd_ok_count += 1;
+        odd_power_sum += p;
+        if h == 3 {
+            h3_ok = true;
+        } else if h == 5 {
+            h5_ok = true;
+        } else if h == 1 && p >= p2 * 0.004 {
+            strong_h1 = true;
+        }
+    }
+    if in_mains_band {
+        h3_ok && h5_ok && odd_power_sum > 0.25 * p2
+    } else {
+        strong_h1 || odd_ok_count >= 2
+    }
+}
+
 // Hann main-lobe maxima, interpolated on the log spectrum. Measure growth
 // separately from level so that a newly plucked string can beat louder sustain.
 impl Tracker {
@@ -937,6 +1078,7 @@ impl Tracker {
                 };
                 let mut weight = 0.0;
                 let mut odd_score = 0.0;
+                let mut non_mult3 = false;
                 for q in peaks {
                     let h = (q.hz / f).round();
                     if !(1.0..=6.0).contains(&h) || (q.hz / h - f).abs() > 0.012 * f {
@@ -953,7 +1095,22 @@ impl Tracker {
                     if h as u8 % 2 == 1 {
                         odd_score += score;
                     }
+                    if h as u8 % 3 != 0 {
+                        non_mult3 = true;
+                    }
                     note.count += 1;
+                }
+                let parent_in_range = nearest_target_cents(targets, p.hz) <= 260.0;
+                if parent_in_range {
+                    if divisor == 2
+                        && odd_score == 0.0
+                        && !has_psd_sub_octave_support(psd, df, f, p.amp * p.amp)
+                    {
+                        continue;
+                    }
+                    if divisor == 3 && !non_mult3 {
+                        continue;
+                    }
                 }
                 note.hz /= weight;
                 // When another open string is an octave above, only odd
@@ -968,6 +1125,29 @@ impl Tracker {
                 }
                 // Tuning is a prior for choosing a string, never a term in its measured Hz.
                 note.score /= 1.0 + (distance / 165.0).powi(2);
+                let f_half = f * 0.5;
+                let d_half = nearest_target_cents(targets, f_half);
+                let p_ref = {
+                    let v = psd_peak_near(psd, df, f);
+                    if v > 0.0 {
+                        v
+                    } else {
+                        p.amp * p.amp
+                    }
+                };
+                if d_half <= 260.0 && has_psd_sub_octave_support(psd, df, f_half, p_ref) {
+                    let f_quarter = f_half * 0.5;
+                    let p_half = psd_peak_near(psd, df, f_half);
+                    let guard_a = nearest_target_cents(targets, f_quarter) <= 260.0
+                        && has_psd_sub_octave_support(psd, df, f_quarter, p_half);
+                    let f_rising = peaks
+                        .iter()
+                        .any(|q| (q.hz / f - 1.0).abs() < 0.012 && q.rise > 0.0);
+                    let guard_b = distance <= 45.0 && d_half <= 45.0 && f_rising;
+                    if !guard_a && !guard_b {
+                        note.score *= 0.25;
+                    }
+                }
                 if note.score > best.score {
                     best = note;
                 }
@@ -1670,6 +1850,100 @@ mod tests {
                 Decision::WrongString { target: 1 },
                 "hop {i} at {hz} Hz oscillated instead of staying latched"
             );
+        }
+    }
+
+    fn hann_spectrum(harmonics: &[(f64, f64)], noise_floor_power: f64) -> [f64; BINS + 1] {
+        let df = 48_000.0 / 8192.0;
+        let sinc = |x: f64| {
+            if x.abs() < 1e-12 {
+                1.0
+            } else {
+                let px = std::f64::consts::PI * x;
+                px.sin() / px
+            }
+        };
+        let mut psd = [noise_floor_power; BINS + 1];
+        for &(freq, db) in harmonics {
+            let amp = 10.0_f64.powf(db / 20.0);
+            let center = freq / df;
+            let lo = (center.floor() as isize - 8).max(0) as usize;
+            let hi = (center.ceil() as usize + 8).min(BINS);
+            for (k, bin) in psd.iter_mut().enumerate().take(hi + 1).skip(lo) {
+                let d = k as f64 - center;
+                let w = 0.5 * sinc(d) + 0.25 * sinc(d - 1.0) + 0.25 * sinc(d + 1.0);
+                *bin += (amp * w).powi(2);
+            }
+        }
+        psd
+    }
+
+    #[test]
+    fn weak_h1_low_e_never_aliases_to_d3_or_g3_across_detuning() {
+        let profiles: &[(&str, &[(f64, f64)])] = &[
+            (
+                "h1=-35dB_h3=-25dB_h4=-22dB_h5=-35dB",
+                &[(1.0, -35.0), (2.0, 0.0), (3.0, -25.0), (4.0, -22.0), (5.0, -35.0)],
+            ),
+            (
+                "h1=-16dB_h3=-22dB_h4=-14dB_no_h5",
+                &[(1.0, -16.0), (2.0, 0.0), (3.0, -22.0), (4.0, -14.0)],
+            ),
+        ];
+        for &(label, rel) in profiles {
+            for cents in [-150.0, -100.0, -70.0, 0.0, 60.0, 100.0, 130.0, 150.0, 180.0] {
+                let f0 = 82.4 * 2.0_f64.powf(cents / 1200.0);
+                let mut hs = [(0.0_f64, 0.0_f64); 5];
+                for (i, &(h, db)) in rel.iter().enumerate() {
+                    hs[i] = (h * f0, db);
+                }
+                let psd = hann_spectrum(&hs[..rel.len()], 1e-6);
+                let mut tracker = Tracker::new(0.0012);
+                let mut locked_hops = 0usize;
+                for h_idx in 0..12 {
+                    let d = tracker.process(hop(&psd), |_| false);
+                    if let Decision::Locked { index, .. } = d {
+                        locked_hops += 1;
+                        assert_eq!(
+                            index, 0,
+                            "profile={label} cents={cents} hop={h_idx}: expected 6E (0), got {d:?}"
+                        );
+                    }
+                }
+                assert!(
+                    locked_hops > 0,
+                    "profile={label} cents={cents}: never locked onto 6E"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detuned_upper_strings_never_invent_phantom_sub_octaves() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let cases: &[(&str, usize, f64)] = &[
+            ("2B -185c", 4, 246.9 * 2.0_f64.powf(-185.0 / 1200.0)),
+            ("2B -150c", 4, targets[4] * 2.0_f64.powf(-150.0 / 1200.0)),
+            ("1E -200c", 5, targets[5] * 2.0_f64.powf(-200.0 / 1200.0)),
+            ("3G -180c", 3, targets[3] * 2.0_f64.powf(-180.0 / 1200.0)),
+            ("4D +30c", 2, targets[2] * 2.0_f64.powf(30.0 / 1200.0)),
+        ];
+        for &(label, want_idx, f0) in cases {
+            let hs = [(f0, 0.0), (2.0 * f0, -6.0), (3.0 * f0, -12.0), (4.0 * f0, -18.0)];
+            let psd = hann_spectrum(&hs, 1e-6);
+            let mut tracker = Tracker::new(0.0012);
+            let mut locked_hops = 0usize;
+            for h_idx in 0..12 {
+                let d = tracker.process(hop(&psd), |_| false);
+                if let Decision::Locked { index, .. } = d {
+                    locked_hops += 1;
+                    assert_eq!(
+                        index, want_idx,
+                        "case={label} ({f0:.2} Hz) hop={h_idx}: expected {want_idx}, got {d:?}"
+                    );
+                }
+            }
+            assert!(locked_hops > 0, "case={label} ({f0:.2} Hz): never locked");
         }
     }
 }
