@@ -445,9 +445,15 @@ impl<const N: usize> AutoTuner<N> {
                             && (dominant_high || same_pitch)
                             && Self::offset(note.hz, targets[slot]).is_some())
                 } else {
-                    // In fixed mode, never let target-conditioned `measure()`
-                    // override the independent fundamental with a 2nd/3rd harmonic.
-                    same_pitch
+                    // In fixed mode, only override `hz` with a higher harmonic
+                    // when its power exceeds the 3-bin neighborhood around `hz`
+                    // (accepts real plucks over weak hum, rejects H2/H3 of low strings).
+                    let f0_bin = (hz / bin_hz).round() as usize;
+                    let lo = f0_bin.saturating_sub(1).min(crate::BINS);
+                    let hi = f0_bin.saturating_add(1).min(crate::BINS);
+                    let f0_peak = power[lo..=hi].iter().copied().fold(0.0, f64::max);
+                    let dominant_over_low = dominant_high && note.amplitude.powi(2) >= f0_peak;
+                    same_pitch || dominant_over_low
                 };
                 if accept_note {
                     return (Some(slot), note.hz, false, GateKind::Normal);
@@ -1904,5 +1910,41 @@ mod tests {
                 "manual={manual:?} expected final Locked index 0 near -250c, got {d:?}"
             );
         }
+    }
+
+    #[test]
+    fn new_fixed_guitar_g3_locks_over_weak_50hz_hum() {
+        let targets = tuning::frequencies(tuning::GUITAR, 440.0);
+        let g3 = targets[3]; // 195.998 Hz
+        let hop_samples = 960_usize; // 20 ms @ 48 kHz
+        let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
+        let mut d = Decision::Silent;
+        for hop_i in 0..12 {
+            let (power, bin_hz, rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+                48_000.0,
+                &[(g3, 0.10), (50.0, 0.03)],
+                hop_i * hop_samples,
+            );
+            d = tuner.process(
+                Hop {
+                    power: &power,
+                    bin_hz,
+                    rms,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+            if let Decision::Locked { index, cents, .. } = d {
+                assert_eq!(index, 3, "hop={hop_i} expected G3 (index 3), got {d:?}");
+                assert!(cents.abs() < 2.0, "hop={hop_i} expected ~0c, got {cents}");
+            }
+        }
+        assert!(
+            matches!(d, Decision::Locked { index: 3, cents, .. } if cents.abs() < 2.0),
+            "expected final G3 lock near 0c over 50 Hz hum, got {d:?}"
+        );
     }
 }
