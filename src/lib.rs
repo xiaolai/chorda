@@ -897,9 +897,22 @@ fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
     let mut odd_ok_count = 0u8;
     let mut odd_power_sum = 0.0_f64;
     let mut h3_ok = false;
+    let mut ih_vals = [0.0_f64; 3];
+    for (slot, m) in ih_vals.iter_mut().zip([3.5_f64, 4.5, 5.5]) {
+        let idx = (m * f0 / df).round();
+        if idx.is_finite() && idx >= 0.0 && (idx as usize) < psd.len() {
+            let v = psd[idx as usize];
+            if v.is_finite() && v > 0.0 {
+                *slot = v;
+            }
+        }
+    }
+    ih_vals.sort_unstable_by(f64::total_cmp);
+    let nf_ih = ih_vals[1].max(1e-18);
+
     let mut h5_ok = false;
     let mut strong_h1 = false;
-    for (h, min_rel, tol_cents) in [(1usize, 1e-4_f64, 18.0_f64), (3, 5e-5, 18.0), (5, 2e-5, 25.0)] {
+    for (h, min_rel, tol_cents) in [(1usize, 1e-4_f64, 25.0_f64), (3, 3e-5, 28.0), (5, 5e-6, 32.0)] {
         if h == 1 && in_mains_band {
             continue;
         }
@@ -961,7 +974,7 @@ fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
                 }
             }
         }
-        let nf = if m == 0 {
+        let nf_loc = if m == 0 {
             1e-18
         } else {
             vals[..m].sort_unstable_by(f64::total_cmp);
@@ -972,7 +985,12 @@ fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
             };
             med.max(1e-18)
         };
-        if p < nf * 10.0 || p < p2 * min_rel {
+        let verified = match h {
+            1 => p >= nf_loc * 6.0 && p >= p2 * min_rel,
+            3 | 5 => p >= nf_ih * 10.0 && p >= nf_loc * 2.0 && p >= p2 * min_rel,
+            _ => false,
+        };
+        if !verified {
             continue;
         }
         odd_ok_count += 1;
@@ -981,7 +999,7 @@ fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
             h3_ok = true;
         } else if h == 5 {
             h5_ok = true;
-        } else if h == 1 && p >= p2 * 0.004 {
+        } else if h == 1 && p >= nf_loc * 10.0 && p >= p2 * 0.004 {
             strong_h1 = true;
         }
     }
@@ -1100,8 +1118,9 @@ impl Tracker {
                     }
                     note.count += 1;
                 }
-                let parent_in_range = nearest_target_cents(targets, p.hz) <= 260.0;
-                if parent_in_range {
+                let parent_in_range = nearest_target_cents(targets, p.hz) <= 205.0;
+                let keeps_locked = previous_hz > 0.0 && (f - previous_hz).abs() < 0.035 * previous_hz;
+                if parent_in_range && !keeps_locked {
                     if divisor == 2
                         && odd_score == 0.0
                         && !has_psd_sub_octave_support(psd, df, f, p.amp * p.amp)
