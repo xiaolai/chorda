@@ -3,7 +3,9 @@
 use crate::{pitch::spectrum_in_range, Decision, Measurement, PluckPhase, Tracker, BINS};
 
 const MIN_HZ: f64 = 23.5;
-const MAX_HZ: f64 = 1600.0;
+// Small (+0.5%) upper interpolation margin so 1600 Hz Hann-FFT peaks (~1600.016 Hz)
+// stay on order=1 instead of rejecting above max_hz.
+const MAX_HZ: f64 = 1608.0;
 const MAX_ORDER: u8 = 10;
 const A4_MIN_HZ: f64 = 415.0;
 const A4_MAX_HZ: f64 = 466.0;
@@ -179,6 +181,44 @@ mod tests {
         (power, hz / 80.0)
     }
 
+    /// Exact 4096-sample Hann / 8192-point FFT power spectrum (bins 0..=512)
+    /// scaled by `4 / sum(window)^2` matching the documented host contract.
+    fn hann_8192_spectrum(sample_rate: f64, sines: &[(f64, f64)]) -> ([f64; BINS + 1], f64, f64) {
+        const WIN: usize = 4096;
+        const FFT: usize = 8192;
+        let mut samples = [0.0_f64; WIN];
+        let mut win_sum = 0.0_f64;
+        let mut rms_sq = 0.0_f64;
+        for (n, dst) in samples.iter_mut().enumerate() {
+            let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * n as f64 / (WIN - 1) as f64).cos());
+            let mut x = 0.0_f64;
+            for &(hz, amp) in sines {
+                x += amp * (2.0 * std::f64::consts::PI * hz * n as f64 / sample_rate).sin();
+            }
+            *dst = x * w;
+            win_sum += w;
+            rms_sq += x * x;
+        }
+        let scale = 4.0 / (win_sum * win_sum);
+        let mut power = [0.0_f64; BINS + 1];
+        for (k, out) in power.iter_mut().enumerate().skip(3) {
+            let angle = -2.0 * std::f64::consts::PI * k as f64 / FFT as f64;
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            // Recurrence avoids 2M trig calls while staying accurate to <1e-12.
+            let (sin_d, cos_d) = angle.sin_cos();
+            let (mut c, mut s) = (1.0_f64, 0.0_f64);
+            for &x in &samples {
+                re += x * c;
+                im += x * s;
+                let next_c = c * cos_d - s * sin_d;
+                s = s * cos_d + c * sin_d;
+                c = next_c;
+            }
+            *out = (re * re + im * im) * scale;
+        }
+        (power, sample_rate / FFT as f64, (rms_sq / WIN as f64).sqrt())
+    }
+
     fn step(
         tuner: &mut Chromatic,
         power: &[f64; BINS + 1],
@@ -273,8 +313,66 @@ mod tests {
         );
         let mut over = [0.0; BINS + 1];
         over[(1700.0 / bin_hz).round() as usize] = 1.0;
-        let _ = step(&mut tuner, &over, bin_hz, 0.1, 440.0, 0.004, false, false);
-        assert!(tuner.pitch_hz().is_none_or(|hz| hz <= MAX_HZ));
+        assert_eq!(
+            step(&mut tuner, &over, bin_hz, 0.1, 440.0, 0.004, false, false),
+            Decision::Noise
+        );
+        assert_eq!(tuner.pitch_hz(), None);
+    }
+
+    #[test]
+    fn hann_8192_1600hz_locks_at_1600hz_and_chime_sidelobes_never_lock() {
+        // Codex R1 P1 #1: 4096-Hann / 8192-FFT 1600 Hz sine interpolates slightly above
+        // 1600.0 Hz (1600.00647 Hz @ 48 kHz, 1600.01594 Hz @ 44.1 kHz); must lock ~1600 Hz.
+        for sr in [48_000.0, 44_100.0] {
+            let (power, bin_hz, rms) = hann_8192_spectrum(sr, &[(1600.0, 0.1)]);
+            let mut tuner = Chromatic::new(0.0012);
+            let mut d = Decision::Silent;
+            for _ in 0..3 {
+                d = step(&mut tuner, &power, bin_hz, rms, 440.0, 0.004, false, false);
+            }
+            match d {
+                Decision::Locked { index, hz, .. } => {
+                    assert_eq!(index, 91, "sr={sr} must lock MIDI 91, not octave-low MIDI 79");
+                    assert!((hz - 1600.0).abs() < 1.0, "sr={sr} got {hz} Hz");
+                }
+                other => panic!("sr={sr} expected 1600 Hz lock, got {other:?}"),
+            }
+            // Direct strict max_hz=1600.0 call must reject instead of halving to ~800 Hz.
+            assert!(
+                crate::pitch::spectrum_in_range(&power, bin_hz, 0.004, 23.5, 1600.0, 10, false)
+                    .is_none(),
+                "sr={sr} strict max_hz=1600.0 must not halve to 800 Hz"
+            );
+        }
+
+        // Codex R1 P1 #2: pure 0.1-amp 1046.5 Hz Hann-8192 chime with ignore_chime=true
+        // must return Noise with zero lock on Hann sidelobes (~140.16 Hz).
+        for sr in [48_000.0, 44_100.0] {
+            let (chime, bin_hz, rms) = hann_8192_spectrum(sr, &[(1046.5, 0.1)]);
+            let mut tuner = Chromatic::new(0.0012);
+            for hop_i in 0..5 {
+                let d = step(&mut tuner, &chime, bin_hz, rms, 440.0, 0.004, true, false);
+                assert_eq!(
+                    d,
+                    Decision::Noise,
+                    "sr={sr} hop {hop_i} must not lock on chime sidelobe: {d:?}"
+                );
+                assert_eq!(tuner.pitch_hz(), None);
+            }
+
+            // Simultaneous non-chime note (A4 = 440 Hz) still tracks cleanly with chime active.
+            let (mix, mix_df, mix_rms) =
+                hann_8192_spectrum(sr, &[(1046.5, 0.1), (440.0, 0.1)]);
+            let mut mix_d = Decision::Silent;
+            for _ in 0..3 {
+                mix_d = step(&mut tuner, &mix, mix_df, mix_rms, 440.0, 0.004, true, false);
+            }
+            assert!(
+                matches!(mix_d, Decision::Locked { index: 69, .. }),
+                "sr={sr} A4 must lock through active chime: {mix_d:?}"
+            );
+        }
     }
 
     #[test]

@@ -44,26 +44,9 @@ pub(crate) fn spectrum_in_range(
     max_order: u8,
     skip_chime: bool,
 ) -> Option<Spectrum> {
-    let strongest;
-    let total;
-    if skip_chime {
-        let mut max_p = 0.0_f64;
-        let mut sum_p = 0.0_f64;
-        for (k, &p) in power.iter().enumerate().skip(3) {
-            if crate::is_chime_freq(k as f64 * bin_hz) {
-                continue;
-            }
-            max_p = max_p.max(p);
-            sum_p += p;
-        }
-        strongest = max_p;
-        total = sum_p;
-    } else {
-        let band = &power[3..];
-        strongest = band.iter().copied().fold(0.0, f64::max);
-        total = band.iter().sum::<f64>();
-    }
-    if strongest <= 0.045 * total {
+    let band = &power[3..];
+    let strongest = band.iter().copied().fold(0.0, f64::max);
+    if strongest <= 0.045 * band.iter().sum::<f64>() {
         return None;
     }
 
@@ -134,9 +117,10 @@ pub(crate) fn spectrum_in_range(
                 weight += w;
                 sum += w * hz / h;
             }
-            // High harmonic orders need at least two aligned partials so a
-            // lone upper peak never collapses to a sub-octave.
-            if order >= 7 && matched < 2 {
+            // High harmonic orders (and lone peaks above max_hz in wide-order
+            // mode) need at least two aligned partials so a single upper peak
+            // never collapses to a sub-octave.
+            if (order >= 7 || (max_order > 6 && order >= 2 && peak > max_hz)) && matched < 2 {
                 continue;
             }
             if score > best {

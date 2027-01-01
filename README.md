@@ -70,7 +70,8 @@ let detected = tuner.detected_capo(); // None while unknown; Some(0) is open.
 ## Chromatic mode
 
 Use `Chromatic::new(0.0012)` with `ChromaticHop` for allocation-free 12-TET
-single-note tuning across `23.5..=1600.0 Hz` (`a4_hz` clamped to `415.0..=466.0`).
+single-note tuning across `23.5..=1600.0 Hz` (with a small upper interpolation
+margin so boundary tones never octave-halve; `a4_hz` clamped to `415.0..=466.0`).
 It reuses `Tracker`'s adaptive noise gate, 3-hop acquisition, octave-jump
 challenger, and smoothing state machine without `Sources` or `Survey`, and
 returns `Decision::Locked` with `index = midi.clamp(0, 127) as usize`.
