@@ -1143,7 +1143,13 @@ impl Tracker {
                     let f_rising = peaks
                         .iter()
                         .any(|q| (q.hz / f - 1.0).abs() < 0.012 && q.rise > 0.0);
-                    let guard_b = distance <= 45.0 && d_half <= 45.0 && f_rising;
+                    let f_half_odd_rising = peaks.iter().any(|q| {
+                        ((q.hz / f_half - 1.0).abs() < 0.012
+                            || (q.hz / (3.0 * f_half) - 1.0).abs() < 0.012)
+                            && q.rise > 0.0
+                    });
+                    let guard_b =
+                        distance <= 45.0 && d_half <= 45.0 && f_rising && !f_half_odd_rising;
                     if !guard_a && !guard_b {
                         note.score *= 0.25;
                     }
@@ -1945,5 +1951,69 @@ mod tests {
             }
             assert!(locked_hops > 0, "case={label} ({f0:.2} Hz): never locked");
         }
+    }
+
+    #[test]
+    fn drop_d_weak_h1_d2_locks_d2_not_d3() {
+        let targets = [73.416192, 110.0, 146.832384, 195.9977, 246.94165, 329.627557];
+        for cents in [-25.0_f64, 0.0, 25.0] {
+            let f0 = targets[0] * 2.0_f64.powf(cents / 1200.0);
+            let hs = [
+                (f0, 20.0 * 0.15_f64.log10()),
+                (2.0 * f0, 0.0),
+                (3.0 * f0, 20.0 * 0.2_f64.log10()),
+                (4.0 * f0, 20.0 * 0.3_f64.log10()),
+            ];
+            let psd = hann_spectrum(&hs, 1e-6);
+            let mut tracker = Tracker::new(0.0012);
+            let mut locked_hops = 0usize;
+            for h_idx in 0..20 {
+                let mut h = hop(&psd);
+                h.targets_hz = targets;
+                let d = tracker.process(h, |_| false);
+                if let Decision::Locked { index, .. } = d {
+                    locked_hops += 1;
+                    assert_eq!(
+                        index, 0,
+                        "drop-d weak-H1 D2 cents={cents} hop={h_idx}: expected D2 (0), got {d:?}"
+                    );
+                }
+            }
+            assert!(
+                locked_hops > 0,
+                "drop-d weak-H1 D2 cents={cents}: never locked onto D2"
+            );
+        }
+    }
+
+    #[test]
+    fn sharp_weak_h1_a2_plus_100c_locks_a2_not_b3() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let f0 = 110.0 * 2.0_f64.powf(100.0 / 1200.0);
+        let hs = [
+            (f0, 20.0 * 0.15_f64.log10()),
+            (2.0 * f0, 0.0),
+            (3.0 * f0, 20.0 * 0.2_f64.log10()),
+            (4.0 * f0, 20.0 * 0.3_f64.log10()),
+        ];
+        let psd = hann_spectrum(&hs, 1e-6);
+        let mut tracker = Tracker::new(0.0012);
+        let mut locked_hops = 0usize;
+        for h_idx in 0..20 {
+            let mut h = hop(&psd);
+            h.targets_hz = targets;
+            let d = tracker.process(h, |_| false);
+            if let Decision::Locked { index, .. } = d {
+                locked_hops += 1;
+                assert_eq!(
+                    index, 1,
+                    "sharp weak-H1 A2 +100c ({f0:.2} Hz) hop={h_idx}: expected A2 (1), got {d:?}"
+                );
+            }
+        }
+        assert!(
+            locked_hops > 0,
+            "sharp weak-H1 A2 +100c ({f0:.2} Hz): never locked onto A2"
+        );
     }
 }
