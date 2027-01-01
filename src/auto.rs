@@ -127,12 +127,17 @@ impl<const N: usize> AutoTuner<N> {
         let last = self.pitch.take();
         let ringing = self.ringing.take();
         let low_target = self.survey.base.iter().any(|&t| t < 60.0);
+        let min_hz = if !self.auto_capo && low_target {
+            23.0
+        } else {
+            24.0
+        };
         let max_order = if low_target { 10 } else { 6 };
         let pitch = spectrum_in_range(
             hop.power,
             hop.bin_hz,
             hop.noise_gate_rms,
-            24.0,
+            min_hz,
             1200.0,
             max_order,
             false,
@@ -440,7 +445,9 @@ impl<const N: usize> AutoTuner<N> {
                             && (dominant_high || same_pitch)
                             && Self::offset(note.hz, targets[slot]).is_some())
                 } else {
-                    dominant_high || same_pitch
+                    // In fixed mode, never let target-conditioned `measure()`
+                    // override the independent fundamental with a 2nd/3rd harmonic.
+                    same_pitch
                 };
                 if accept_note {
                     return (Some(slot), note.hz, false, GateKind::Normal);
@@ -1745,7 +1752,7 @@ mod tests {
         for manual in [None, Some(0)] {
             let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
             let mut d = Decision::Silent;
-            for _ in 0..12 {
+            for hop_i in 0..12 {
                 d = tuner.process(
                     Hop {
                         power: &power,
@@ -1758,6 +1765,17 @@ mod tests {
                     },
                     |_| false,
                 );
+                assert!(
+                    !matches!(d, Decision::WrongString { .. }),
+                    "manual={manual:?} hop={hop_i} unexpected WrongString: {d:?}"
+                );
+                if let Decision::Locked { index, cents, .. } = d {
+                    assert_eq!(index, 0, "manual={manual:?} hop={hop_i} misassigned: {d:?}");
+                    assert!(
+                        (cents - (-200.0)).abs() < 3.0,
+                        "manual={manual:?} hop={hop_i} expected ~-200c, got {cents}"
+                    );
+                }
             }
             match d {
                 Decision::Locked { index, cents, .. } => {
@@ -1769,6 +1787,122 @@ mod tests {
                 }
                 other => panic!("manual={manual:?} expected Locked index 0, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn new_fixed_drop_d_low_d_detuned_to_c2_never_locks_third_harmonic() {
+        let targets = tuning::frequencies(tuning::DROP_D, 440.0);
+        let c2 = targets[0] * 2.0_f64.powf(-200.0 / 1200.0);
+        let (power, bin_hz, rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            48_000.0,
+            &[(c2, 0.10), (c2 * 2.0, 0.02), (c2 * 3.0, 0.08)],
+            0,
+        );
+        for manual in [None, Some(0)] {
+            let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
+            let mut d = Decision::Silent;
+            for hop_i in 0..12 {
+                d = tuner.process(
+                    Hop {
+                        power: &power,
+                        bin_hz,
+                        rms,
+                        targets_hz: targets,
+                        manual,
+                        tolerance_cents: 5.0,
+                        noise_gate_rms: 0.004,
+                    },
+                    |_| false,
+                );
+                assert!(
+                    !matches!(d, Decision::WrongString { .. }),
+                    "manual={manual:?} hop={hop_i} unexpected WrongString: {d:?}"
+                );
+                if let Decision::Locked { index, cents, .. } = d {
+                    assert_eq!(index, 0, "manual={manual:?} hop={hop_i} locked harmonic: {d:?}");
+                    assert!(
+                        (cents - (-200.0)).abs() < 3.0,
+                        "manual={manual:?} hop={hop_i} expected ~-200c, got {cents}"
+                    );
+                }
+            }
+            assert!(
+                matches!(d, Decision::Locked { index: 0, cents, .. } if (cents - (-200.0)).abs() < 3.0),
+                "manual={manual:?} expected final Locked index 0 near -200c, got {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_fixed_bass_tracks_a0_detuned_minus_250_cents_on_quarter_fft() {
+        let bin_hz = 2.9296875_f64; // 48 kHz / 4 / 4096
+        let targets = tuning::frequencies([21_u8, 23, 28, 33, 38, 43], 440.0); // A0..G2
+        let a0_m250 = targets[0] * 2.0_f64.powf(-250.0 / 1200.0); // ~23.80 Hz
+        // Exact 2.9296875 Hz (÷4 4096-pt) Hann bins matching the host contract.
+        const WIN: usize = 2048;
+        const FFT: usize = 4096;
+        let sr = 12_000.0_f64;
+        let mut samples = [0.0_f64; WIN];
+        let mut win_sum = 0.0_f64;
+        let mut rms_sq = 0.0_f64;
+        for (n, dst) in samples.iter_mut().enumerate() {
+            let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * n as f64 / (WIN - 1) as f64).cos());
+            let t = n as f64 / sr;
+            let x = 0.10 * (2.0 * std::f64::consts::PI * a0_m250 * t).sin()
+                + 0.08 * (2.0 * std::f64::consts::PI * a0_m250 * 2.0 * t).sin();
+            *dst = x * w;
+            win_sum += w;
+            rms_sq += x * x;
+        }
+        let scale = 4.0 / (win_sum * win_sum);
+        let mut q_power = [0.0_f64; 513];
+        for (k, out) in q_power.iter_mut().enumerate().skip(3) {
+            let angle = -2.0 * std::f64::consts::PI * k as f64 / FFT as f64;
+            let (sin_d, cos_d) = angle.sin_cos();
+            let (mut re, mut im, mut c, mut s) = (0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64);
+            for &x in &samples {
+                re += x * c;
+                im += x * s;
+                let next_c = c * cos_d - s * sin_d;
+                s = s * cos_d + c * sin_d;
+                c = next_c;
+            }
+            *out = (re * re + im * im) * scale;
+        }
+        let q_rms = (rms_sq / WIN as f64).sqrt();
+        for manual in [None, Some(0)] {
+            let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
+            let mut d = Decision::Silent;
+            for hop_i in 0..12 {
+                d = tuner.process(
+                    Hop {
+                        power: &q_power,
+                        bin_hz,
+                        rms: q_rms,
+                        targets_hz: targets,
+                        manual,
+                        tolerance_cents: 5.0,
+                        noise_gate_rms: 0.004,
+                    },
+                    |_| false,
+                );
+                assert!(
+                    !matches!(d, Decision::WrongString { .. }),
+                    "manual={manual:?} hop={hop_i} unexpected WrongString: {d:?}"
+                );
+                if let Decision::Locked { index, cents, .. } = d {
+                    assert_eq!(index, 0, "manual={manual:?} hop={hop_i} wrong index: {d:?}");
+                    assert!(
+                        (cents - (-250.0)).abs() < 10.0,
+                        "manual={manual:?} hop={hop_i} expected ~-250c, got {cents}"
+                    );
+                }
+            }
+            assert!(
+                matches!(d, Decision::Locked { index: 0, cents, .. } if (cents - (-250.0)).abs() < 10.0),
+                "manual={manual:?} expected final Locked index 0 near -250c, got {d:?}"
+            );
         }
     }
 }
