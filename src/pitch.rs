@@ -1,6 +1,9 @@
 //! Target-free pitch evidence from a single Hann-windowed spectrum.
 pub(crate) struct Spectrum {
     pub primary: f64,
+    pub amplitude: f64,
+    pub harmonics: u8,
+    pub score: f64,
     audible: [f64; 24],
     bin_hz: f64,
 }
@@ -27,10 +30,40 @@ impl Spectrum {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Option<Spectrum> {
-    let band = &power[3..];
-    let strongest = band.iter().copied().fold(0.0, f64::max);
-    if strongest <= 0.045 * band.iter().sum::<f64>() {
+    spectrum_in_range(power, bin_hz, attack_rms, 24.0, 1200.0, 6, false)
+}
+
+pub(crate) fn spectrum_in_range(
+    power: &[f64; 513],
+    bin_hz: f64,
+    attack_rms: f32,
+    min_hz: f64,
+    max_hz: f64,
+    max_order: u8,
+    skip_chime: bool,
+) -> Option<Spectrum> {
+    let strongest;
+    let total;
+    if skip_chime {
+        let mut max_p = 0.0_f64;
+        let mut sum_p = 0.0_f64;
+        for (k, &p) in power.iter().enumerate().skip(3) {
+            if crate::is_chime_freq(k as f64 * bin_hz) {
+                continue;
+            }
+            max_p = max_p.max(p);
+            sum_p += p;
+        }
+        strongest = max_p;
+        total = sum_p;
+    } else {
+        let band = &power[3..];
+        strongest = band.iter().copied().fold(0.0, f64::max);
+        total = band.iter().sum::<f64>();
+    }
+    if strongest <= 0.045 * total {
         return None;
     }
 
@@ -38,6 +71,9 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Opti
     let mut peaks = [(0.0, 0.0); 24];
     let mut len = 0;
     for k in 3..512 {
+        if skip_chime && crate::is_chime_freq(k as f64 * bin_hz) {
+            continue;
+        }
         let p = power[k];
         if p < strongest * 0.001 || p <= power[k - 1] || p < power[k + 1] {
             continue;
@@ -72,14 +108,16 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Opti
     let mut best = 0.0;
     let mut answer = None;
     for &(peak, _) in peaks {
-        for order in 1..=6 {
+        for order in 1..=max_order {
             let seed = peak / order as f64;
-            if !(24.0..=1200.0).contains(&seed) {
+            if !(min_hz..=max_hz).contains(&seed) {
                 continue;
             }
             let mut score = 0.0;
             let mut sum = 0.0;
             let mut weight = 0.0;
+            let mut matched = 0_u8;
+            let mut amplitude = 0.0_f64;
             for &(hz, amp) in peaks {
                 let h = (hz / seed).round();
                 if !(1.0..=10.0).contains(&h)
@@ -87,6 +125,8 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Opti
                 {
                     continue;
                 }
+                matched += 1;
+                amplitude = amplitude.max(amp);
                 score += amp / (1.0 + 0.12 * h);
                 // The first few partials refine weak, poorly resolved bass
                 // fundamentals. Higher partials tend to stretch sharp.
@@ -94,14 +134,22 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Opti
                 weight += w;
                 sum += w * hz / h;
             }
+            // High harmonic orders need at least two aligned partials so a
+            // lone upper peak never collapses to a sub-octave.
+            if order >= 7 && matched < 2 {
+                continue;
+            }
             if score > best {
                 best = score;
-                answer = Some(sum / weight);
+                answer = Some((sum / weight, amplitude, matched, score));
             }
         }
     }
-    answer.map(|primary| Spectrum {
+    answer.map(|(primary, amplitude, harmonics, score)| Spectrum {
         primary,
+        amplitude,
+        harmonics,
+        score,
         audible,
         bin_hz,
     })
@@ -114,4 +162,35 @@ fn recovers_missing_low_fundamental() {
     power[10] = 1.0;
     power[15] = 0.25;
     assert!((spectrum(&power, 6., 0.004).unwrap().primary - 30.0).abs() < 0.01);
+}
+
+#[test]
+fn spectrum_in_range_recovers_hpf_missing_fundamental_and_guards_high_orders() {
+    let bin_hz = 48_000.0 / 8192.0;
+    // A0 (27.5 Hz) through a 150 Hz HPF: only partials h=6..=10 survive.
+    let mut power = [0.0; 513];
+    for h in 6..=10 {
+        let bin = (27.5 * h as f64 / bin_hz).round() as usize;
+        power[bin] = 1.0;
+    }
+    let spec = spectrum_in_range(&power, bin_hz, 0.004, 23.5, 1600.0, 10, false)
+        .expect("must recover A0 under 150 Hz HPF");
+    assert!((spec.primary - 27.5).abs() < 0.5, "got {} Hz", spec.primary);
+    assert!(spec.harmonics >= 4);
+
+    // Lone high peak (G6 = 1568 Hz) must stay at 1568 Hz, never sub-octave-halve.
+    let mut high = [0.0; 513];
+    let g6_bin = 1568.0 / bin_hz;
+    let k = g6_bin.round() as usize;
+    high[k] = 1.0;
+    let spec_hi = spectrum_in_range(&high, bin_hz, 0.004, 23.5, 1600.0, 10, false)
+        .expect("must detect G6");
+    assert!((spec_hi.primary - k as f64 * bin_hz).abs() < 1.0);
+    assert_eq!(spec_hi.harmonics, 1);
+
+    // Chime masking skips 1046.5 Hz only when skip_chime=true.
+    let mut c6 = [0.0; 513];
+    c6[(1046.5 / bin_hz).round() as usize] = 1.0;
+    assert!(spectrum_in_range(&c6, bin_hz, 0.004, 23.5, 1600.0, 10, false).is_some());
+    assert!(spectrum_in_range(&c6, bin_hz, 0.004, 23.5, 1600.0, 10, true).is_none());
 }

@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod auto;
+mod chromatic;
 mod pitch;
 mod source;
-pub use auto::{tuning, AutoTuner};
+pub use auto::{tuning, AutoTuner, CapoStatus};
+pub use chromatic::{Chromatic, ChromaticHop};
 use source::Sources;
 
 const BINS: usize = 512;
@@ -328,11 +330,21 @@ impl Tracker {
         measurement: Option<T>,
         sustained: bool,
     ) -> Result<T, Decision> {
+        self.gate_rms(hop.rms, hop.noise_gate_rms, measurement, sustained)
+    }
+
+    fn gate_rms<T>(
+        &mut self,
+        rms: f64,
+        noise_gate_rms: f32,
+        measurement: Option<T>,
+        sustained: bool,
+    ) -> Result<T, Decision> {
         if measurement.is_none() {
-            self.noise_floor_rms += 0.06 * (hop.rms as f32 - self.noise_floor_rms);
+            self.noise_floor_rms += 0.06 * (rms as f32 - self.noise_floor_rms);
         }
-        let gate = if hop.noise_gate_rms > 0.0041 {
-            hop.noise_gate_rms as f64
+        let gate = if noise_gate_rms > 0.0041 {
+            noise_gate_rms as f64
         } else {
             let open = (self.noise_floor_rms as f64).clamp(
                 0.0005,
@@ -349,9 +361,9 @@ impl Tracker {
                 open
             }
         };
-        measurement.filter(|_| hop.rms >= gate).ok_or_else(|| {
+        measurement.filter(|_| rms >= gate).ok_or_else(|| {
             self.release();
-            if hop.rms < gate {
+            if rms < gate {
                 Decision::Silent
             } else {
                 Decision::Noise

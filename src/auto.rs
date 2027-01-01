@@ -1,9 +1,10 @@
 use crate::{
-    pitch::{spectrum, Spectrum},
+    pitch::{spectrum_in_range, Spectrum},
     Decision, Hop, Tracker,
 };
 
 mod survey;
+pub use survey::CapoStatus;
 use survey::Survey;
 
 /// Open MIDI notes in physical order, from the last string to string 1.
@@ -35,6 +36,7 @@ pub struct AutoTuner<const N: usize> {
     pitch: Option<Spectrum>,
     ringing: Option<f64>,
     attack: u8,
+    auto_capo: bool,
 }
 
 impl<const N: usize> AutoTuner<N> {
@@ -46,7 +48,38 @@ impl<const N: usize> AutoTuner<N> {
             pitch: None,
             ringing: None,
             attack: 0,
+            auto_capo: true,
         }
+    }
+
+    /// Fixed-target tuner without automatic capo transposition.
+    /// Caller supplies already-shifted target frequencies on every hop.
+    pub fn new_fixed(noise_floor_rms: f32) -> Self {
+        let mut tuner = Self::new(noise_floor_rms);
+        tuner.auto_capo = false;
+        tuner
+    }
+
+    /// Toggle automatic capo detection. Changing mode resets `Survey` and
+    /// pitch continuity while preserving `noise_floor_rms` and `targets_hz`.
+    pub fn set_auto_capo(&mut self, enabled: bool) {
+        if self.auto_capo == enabled {
+            return;
+        }
+        let floor = self.tracker.noise_floor_rms;
+        let base = self.survey.base;
+        *self = Self::new(floor);
+        self.auto_capo = enabled;
+        self.survey.base = base;
+    }
+
+    pub fn is_auto_capo(&self) -> bool {
+        self.auto_capo
+    }
+
+    /// Current capo hypothesis counts, masks, runner-up and margin.
+    pub fn capo_status(&self) -> CapoStatus {
+        self.survey.status()
     }
 
     /// Applied auto-detected capo offset (Chorda has no manual capo input).
@@ -82,14 +115,28 @@ impl<const N: usize> AutoTuner<N> {
     pub fn process(&mut self, mut hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
         let manual_string = hop.manual;
         if self.survey.base != hop.targets_hz {
+            let auto_capo = self.auto_capo;
             *self = Self::new(self.tracker.noise_floor_rms);
+            self.auto_capo = auto_capo;
             self.survey.base = hop.targets_hz;
         }
-        self.survey.tick(manual_string);
+        if self.auto_capo {
+            self.survey.tick(manual_string);
+        }
         self.tracker.begin(manual_string);
         let last = self.pitch.take();
         let ringing = self.ringing.take();
-        let pitch = spectrum(hop.power, hop.bin_hz, hop.noise_gate_rms);
+        let low_target = self.survey.base.iter().any(|&t| t < 60.0);
+        let max_order = if low_target { 10 } else { 6 };
+        let pitch = spectrum_in_range(
+            hop.power,
+            hop.bin_hz,
+            hop.noise_gate_rms,
+            24.0,
+            1200.0,
+            max_order,
+            false,
+        );
         let prior = self.tracker.active;
         let old = prior.map(|s| s.obs_hz);
         let sustaining = old.is_some();
@@ -108,10 +155,13 @@ impl<const N: usize> AutoTuner<N> {
         // Measure once against the current fret. On a ringing guitar a pair of
         // strings can resemble partials of a nonexistent lower fundamental.
         let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
-        let fret = self.capo();
+        let fret = if self.auto_capo { self.capo() } else { 0 };
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
         // Keep `Sources` off during manual string selection (intentional #3934 scope).
-        let note = if N == 6 && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz) {
+        let note = if N == 6
+            && !low_target
+            && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz)
+        {
             let targets = std::array::from_fn(|i| hop.targets_hz[i] * scale);
             self.tracker.measure(
                 hop.power,
@@ -222,8 +272,8 @@ impl<const N: usize> AutoTuner<N> {
             step_hz,
             hz,
             suppress_lock,
-            self.survey.confirmed.is_none(),
-            true,
+            self.auto_capo && self.survey.confirmed.is_none(),
+            self.auto_capo,
         );
         let direct =
             outcome.origin == crate::PluckOrigin::Direct && self.tracker.sources.owner().is_none();
@@ -235,7 +285,7 @@ impl<const N: usize> AutoTuner<N> {
         // transient `Sources` voting window can never permanently drop history writes.
         // Retune fires ONLY on `direct && settled && held == SETTLED` after a >=1%
         // pitch turn reset `held` (never on passive decay).
-        if !voting && !outcome.challenger_active && manual_string.is_none() {
+        if self.auto_capo && !voting && !outcome.challenger_active && manual_string.is_none() {
             if outcome.held >= SETTLED && !outcome.settlement.is_settled() {
                 if let Some(tick) = self
                     .survey
@@ -255,7 +305,7 @@ impl<const N: usize> AutoTuner<N> {
             }
         }
         self.pitch = Some(observation);
-        if self.capo() != fret {
+        if self.auto_capo && self.capo() != fret {
             // A remapped target ends the live lock, not the pluck identity or
             // monotonic settlement receipt. Start hop 1 of acquisition against
             // the newly confirmed fret on this same hop (matching AD timing).
@@ -301,12 +351,13 @@ impl<const N: usize> AutoTuner<N> {
             }
             return Decision::Identifying;
         }
-        if !outcome.challenger_active && outcome.settlement.is_settled() {
+        if self.auto_capo && !outcome.challenger_active && outcome.settlement.is_settled() {
             self.survey.reattribute_by_id(outcome.id, outcome.slot);
         }
         match gate_kind {
             GateKind::ForeignOrDisputed => {
-                let disputed_now = manual_string.is_none()
+                let disputed_now = self.auto_capo
+                    && manual_string.is_none()
                     && self.survey.confirmed.is_some()
                     && self.survey.disputed.is_some();
                 if disputed_now || !outcome.challenger_active {
@@ -333,7 +384,8 @@ impl<const N: usize> AutoTuner<N> {
         for t in &mut hop.targets_hz {
             *t *= new_scale;
         }
-        let disputed = manual_string.is_none()
+        let disputed = self.auto_capo
+            && manual_string.is_none()
             && self.survey.confirmed.is_some()
             && self.survey.disputed.is_some();
         if disputed && !suppress_lock {
@@ -359,7 +411,7 @@ impl<const N: usize> AutoTuner<N> {
         // Before we know the transposition, slots are provisional.
         // An alias switching rank cannot displace a compatible assignment
         // on a still-continuous trajectory (must be < 1.2% from prior.hz).
-        if self.survey.confirmed.is_none() && manual_string.is_none() {
+        if self.auto_capo && self.survey.confirmed.is_none() && manual_string.is_none() {
             if let Some((slot, slot_hz)) = prior_slot {
                 if (hz / slot_hz - 1.0).abs() < 0.012
                     && note.as_ref().is_none_or(|n| n.index != slot)
@@ -392,7 +444,7 @@ impl<const N: usize> AutoTuner<N> {
         }
         // A new pluck can lock before it has lasted long enough to vote.
         // Don't tell the player to retune against a possibly obsolete fret.
-        if manual_string.is_none() && self.survey.confirmed.is_some() {
+        if self.auto_capo && manual_string.is_none() && self.survey.confirmed.is_some() {
             let foreign = !targets.iter().any(|&t| Self::offset(hz, t).is_some());
             if self.survey.disputed.is_some() || foreign {
                 return (None, hz, true, GateKind::ForeignOrDisputed);
@@ -1492,6 +1544,186 @@ mod tests {
             assert!(
                 a.settlement.is_settled(),
                 "post-remap hop {hop_i} must keep settled state"
+            );
+        }
+    }
+
+    fn assert_fixed_detuned<const N: usize>(base: [u8; N]) {
+        let mut tuner = AutoTuner::<N>::new_fixed(0.0012);
+        assert!(!tuner.is_auto_capo());
+        let shifted = base.map(|m| m + 2);
+        let targets = tuning::frequencies(shifted, 440.0);
+        for (i, &target) in targets.iter().enumerate() {
+            for detune in [-150.0_f64, 150.0_f64] {
+                tuner.tracker.release();
+                let hz = target * 2.0_f64.powf(detune / 1200.0);
+                let mut power = [0.0; 513];
+                power[80] = 1.0;
+                power[160] = 0.5;
+                let mut decision = Decision::Silent;
+                for _ in 0..12 {
+                    decision = tuner.process(
+                        Hop {
+                            power: &power,
+                            bin_hz: hz / 80.0,
+                            rms: 0.1,
+                            targets_hz: targets,
+                            manual: None,
+                            tolerance_cents: 5.0,
+                            noise_gate_rms: 0.004,
+                        },
+                        |_| false,
+                    );
+                }
+                let min_abs = targets
+                    .iter()
+                    .map(|&t| (1200.0 * (hz / t).log2()).abs())
+                    .fold(f64::INFINITY, f64::min);
+                match decision {
+                    Decision::Locked { index, cents, .. } => {
+                        let expected_cents = 1200.0 * (hz / targets[index]).log2();
+                        assert!(
+                            (expected_cents.abs() - min_abs).abs() < 1e-6,
+                            "N={N} i={i} detune={detune} chose non-nearest index={index} ({expected_cents} vs min {min_abs})"
+                        );
+                        // Unison pairs always resolve to the first matching index in auto mode.
+                        let first_twin = targets.iter().position(|&t| t == targets[index]).unwrap();
+                        assert_eq!(index, first_twin, "N={N} i={i} detune={detune}");
+                        assert!(
+                            (cents - expected_cents).abs() < 1.0,
+                            "N={N} i={i} detune={detune} got {cents}, want {expected_cents}"
+                        );
+                    }
+                    other => panic!("N={N} i={i} detune={detune}: {other:?}"),
+                }
+                assert_eq!(tuner.capo(), 0);
+                assert_eq!(tuner.detected_capo(), None);
+                assert_eq!(tuner.capo_status(), CapoStatus::default());
+            }
+        }
+    }
+
+    #[test]
+    fn new_fixed_tunes_detuned_strings_across_1_to_12_without_transposition() {
+        assert_fixed_detuned([69_u8]);
+        assert_fixed_detuned([43_u8, 50, 57]);
+        assert_fixed_detuned(tuning::UKULELE);
+        assert_fixed_detuned(tuning::BASS_5);
+        assert_fixed_detuned(tuning::GUITAR);
+        assert_fixed_detuned(tuning::GUITAR_7);
+        assert_fixed_detuned(tuning::GUITAR_8);
+        assert_fixed_detuned(tuning::GUITAR_12);
+    }
+
+    #[test]
+    fn new_fixed_manual_mode_disambiguates_unison_12_string_and_reports_wrong_string() {
+        let mut tuner = AutoTuner::<12>::new_fixed(0.0012);
+        let selected = pluck(&mut tuner, tuning::GUITAR_12, 64, Some(11), false);
+        assert!(matches!(
+            selected,
+            Decision::Locked {
+                index: 11,
+                direction: 3,
+                ..
+            }
+        ));
+        assert_eq!(
+            pluck(&mut tuner, tuning::GUITAR_12, 59, Some(11), false),
+            Decision::WrongString { target: 11 }
+        );
+        let b_twin = pluck(&mut tuner, tuning::GUITAR_12, 59, Some(9), false);
+        assert!(matches!(
+            b_twin,
+            Decision::Locked {
+                index: 9,
+                direction: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn set_auto_capo_preserves_mode_across_target_changes_and_resets_survey() {
+        let mut tuner = AutoTuner::new(0.0012);
+        assert!(tuner.is_auto_capo());
+        let base = tuning::UKULELE;
+        for note in base {
+            pluck(&mut tuner, base, note + 3, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(3));
+        assert_eq!(tuner.capo_status().confirmed, Some(3));
+
+        // Disabling resets Survey so targets stay unshifted and persists across target swaps.
+        tuner.set_auto_capo(false);
+        assert!(!tuner.is_auto_capo());
+        assert_eq!(tuner.detected_capo(), None);
+        assert_eq!(tuner.capo(), 0);
+        assert_eq!(tuner.capo_status(), CapoStatus::default());
+
+        let new_targets = tuning::BASS;
+        let locked = pluck(&mut tuner, new_targets, new_targets[0], None, false);
+        assert!(!tuner.is_auto_capo(), "target change must preserve auto_capo=false");
+        assert!(matches!(locked, Decision::Locked { index: 0, direction: 3, .. }));
+
+        // Re-enabling resets Survey + tracker cleanly.
+        tuner.set_auto_capo(true);
+        assert!(tuner.is_auto_capo());
+        assert_eq!(tuner.detected_capo(), None);
+        assert_eq!(tuner.capo_status(), CapoStatus::default());
+        for note in new_targets {
+            pluck(&mut tuner, new_targets, note + 2, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(2));
+        assert_eq!(tuner.capo_status().confirmed, Some(2));
+    }
+
+    #[test]
+    fn bass_quarter_fft_tracks_a0_b0_e1_including_150hz_hpf() {
+        let bin_hz = 2.9296875_f64; // 48 kHz / 4 / 4096
+        let targets = tuning::frequencies([21_u8, 23, 28, 33, 38, 43], 440.0); // A0, B0, E1, A1, D2, G2
+        let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
+        for (idx, (midi, hpf)) in [(21_u8, false), (21, true), (23, false), (23, true), (28, false), (28, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let expected_idx = targets
+                .iter()
+                .position(|&t| (t - tuning::frequencies([midi], 440.0)[0]).abs() < 1e-6)
+                .unwrap();
+            let hz = targets[expected_idx];
+            let mut power = [0.0; 513];
+            for h in 1..=10 {
+                let f = hz * h as f64;
+                if hpf && f < 150.0 {
+                    continue;
+                }
+                let bin = f / bin_hz;
+                let k = bin.round() as usize;
+                if (3..512).contains(&k) {
+                    power[k] += 1.0;
+                    power[k + 1] += (-1.2 * (k as f64 + 1.0 - bin).powi(2)).exp() * 0.25;
+                    power[k - 1] += (-1.2 * (k as f64 - 1.0 - bin).powi(2)).exp() * 0.25;
+                }
+            }
+            tuner.tracker.release();
+            let mut d = Decision::Silent;
+            for _ in 0..12 {
+                d = tuner.process(
+                    Hop {
+                        power: &power,
+                        bin_hz,
+                        rms: 0.1,
+                        targets_hz: targets,
+                        manual: None,
+                        tolerance_cents: 5.0,
+                        noise_gate_rms: 0.004,
+                    },
+                    |_| false,
+                );
+            }
+            assert!(
+                matches!(d, Decision::Locked { index, cents, .. } if index == expected_idx && cents.abs() < 20.0),
+                "case {idx} (midi={midi}, hpf={hpf}): got {d:?}"
             );
         }
     }

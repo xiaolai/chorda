@@ -3,6 +3,20 @@ use crate::PluckId;
 // Fixed capacity for N <= 12 (max N active readings + N move votes).
 const MAX_RECORDS: usize = 24;
 
+/// Snapshot of capo hypothesis evidence for host diagnostics and UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapoStatus {
+    pub confirmed: Option<u8>,
+    pub disputed: bool,
+    pub runner_up: u8,
+    pub matched_count: u8,
+    pub unmatched_count: u8,
+    pub observation_count: u8,
+    pub margin: i32,
+    pub matched_mask: u16,
+    pub distinguishing_mask: u16,
+}
+
 // Identity comes from the attack (`PluckId`). Only expiry and refinement windows
 // use the tick at which the reading settled. Every finalized `PluckId` resides in
 // at most one `records[idx]` slot; `votes` and `readings` hold index pointers only.
@@ -269,23 +283,110 @@ impl<const N: usize> Survey<N> {
         self.gc_unreferenced();
     }
 
-    fn winner(&self, played: usize, required: usize) -> Option<u8> {
-        if played < required {
-            return None;
-        }
+    fn masks_for<'a>(
+        base: &[f64; N],
+        records: &[Option<SettledRecord>; MAX_RECORDS],
+        slots: impl IntoIterator<Item = &'a Option<u8>> + Clone,
+    ) -> [u16; 25] {
         // Negative shifts compete but cannot be applied as a capo.
         let mut votes = [0_u16; 25];
         // Even an ambiguous spectrum contributes at most one string per shift.
         for (index, mask) in votes.iter_mut().enumerate() {
             let scale = 2.0_f64.powf((index as f64 - 12.) / 12.);
-            for &idx in self.votes.iter().flatten() {
-                if let Some(p) = self.records[idx as usize] {
-                    if let Some((i, _)) = p.assign(&self.base, scale, 45.) {
+            for &idx in slots.clone().into_iter().flatten() {
+                if let Some(p) = records[idx as usize] {
+                    if let Some((i, _)) = p.assign(base, scale, 45.) {
                         *mask |= 1 << i;
                     }
                 }
             }
         }
+        votes
+    }
+
+    pub fn status(&self) -> CapoStatus {
+        let votes_count = self.votes.iter().flatten().count();
+        let (observation_count, masks) = if votes_count > 0 {
+            (
+                votes_count as u8,
+                Self::masks_for(&self.base, &self.records, &self.votes),
+            )
+        } else if self.confirmed.is_some() {
+            let readings_count = self.readings.iter().flatten().count();
+            if readings_count == 0 {
+                return CapoStatus {
+                    confirmed: self.confirmed,
+                    disputed: self.disputed.is_some(),
+                    ..CapoStatus::default()
+                };
+            }
+            (
+                readings_count as u8,
+                Self::masks_for(&self.base, &self.records, &self.readings),
+            )
+        } else {
+            return CapoStatus::default();
+        };
+        let scores = masks.map(u16::count_ones);
+        let lead_idx = if let Some(k) = self.confirmed.filter(|_| self.disputed.is_none()) {
+            12 + usize::from(k)
+        } else {
+            let max_nonneg = scores[12..].iter().copied().max().unwrap_or(0);
+            self.confirmed
+                .map(|k| 12 + usize::from(k))
+                .filter(|&i| scores[i] == max_nonneg)
+                .unwrap_or_else(|| {
+                    (12..25)
+                        .find(|&i| scores[i] == max_nonneg)
+                        .unwrap_or(12)
+                })
+        };
+        let mut runner_up = 0_u8;
+        let mut runner_score = 0_u32;
+        let mut saw_runner = false;
+        for fret in 0..=12_u8 {
+            let idx = 12 + usize::from(fret);
+            if idx == lead_idx {
+                continue;
+            }
+            if !saw_runner || scores[idx] > runner_score {
+                runner_up = fret;
+                runner_score = scores[idx];
+                saw_runner = true;
+            }
+        }
+        let mut best_other_all_idx = if lead_idx == 0 { 1 } else { 0 };
+        for i in 0..25 {
+            if i == lead_idx {
+                continue;
+            }
+            if scores[i] > scores[best_other_all_idx] {
+                best_other_all_idx = i;
+            }
+        }
+        let matched_mask = masks[lead_idx];
+        let matched_count = scores[lead_idx] as u8;
+        let unmatched_count = observation_count.saturating_sub(matched_count);
+        let margin = scores[lead_idx] as i32 - scores[best_other_all_idx] as i32;
+        let distinguishing_mask = matched_mask & !masks[12 + usize::from(runner_up)];
+        CapoStatus {
+            confirmed: self.confirmed,
+            disputed: self.disputed.is_some(),
+            runner_up,
+            matched_count,
+            unmatched_count,
+            observation_count,
+            margin,
+            matched_mask,
+            distinguishing_mask,
+        }
+    }
+
+    fn winner(&self, played: usize, required: usize) -> Option<u8> {
+        if played < required {
+            return None;
+        }
+        let votes = Self::masks_for(&self.base, &self.records, &self.votes);
         let scores = votes.map(u16::count_ones);
         let best = *scores.iter().max().unwrap();
         let mut winners = scores.iter().enumerate().filter(|(_, n)| **n == best);
@@ -594,6 +695,73 @@ mod tests {
             let c = survey.cents(0, 0).expect("retuned G4 reading must stay intact");
             assert!((c - 59.0).abs() < 0.05, "expected +59¢, got {c}");
         }
+        survey.assert_single_record_invariants();
+    }
+
+    #[test]
+    fn capo_status_reports_counts_masks_runner_up_margin_and_dispute() {
+        let mut survey = Survey::new();
+        let freqs = tuning::frequencies(tuning::GUITAR, 440.0);
+        survey.base = freqs;
+        assert_eq!(survey.status(), CapoStatus::default());
+
+        // Partial acquisition: [E2, A2, D3, G3] -> capo 0 leads 4 vs runner-up 5 (3 matches).
+        for (i, &hz) in freqs[..4].iter().enumerate() {
+            survey.tick(None);
+            survey.commit_settled(PluckId(i as u64 + 1), hz, hz);
+        }
+        let partial = survey.status();
+        assert_eq!(partial.confirmed, None);
+        assert!(!partial.disputed);
+        assert_eq!(partial.observation_count, 4);
+        assert_eq!(partial.matched_count, 4);
+        assert_eq!(partial.unmatched_count, 0);
+        assert_eq!(partial.runner_up, 5);
+        assert_eq!(partial.margin, 1);
+        assert_eq!(partial.matched_mask, 0b001111);
+        assert_eq!(partial.distinguishing_mask, 0b001000);
+
+        // Complete pass confirms capo 0 and falls back to readings cleanly.
+        for (i, &hz) in freqs[4..].iter().enumerate() {
+            survey.tick(None);
+            survey.commit_settled(PluckId(i as u64 + 10), hz, hz);
+        }
+        let full = survey.status();
+        assert_eq!(full.confirmed, Some(0));
+        assert!(!full.disputed);
+        assert_eq!(full.observation_count, 6);
+        assert_eq!(full.matched_count, 6);
+        assert_eq!(full.unmatched_count, 0);
+        assert_eq!(full.matched_mask, 0b111111);
+        assert_eq!(full.runner_up, 5);
+        // Fret 5 matches 45, 50, 55, and 64 (B3+5 = E4) -> margin 6 - 4 = 2.
+        assert_eq!(full.margin, 2);
+        assert_eq!(full.distinguishing_mask, 0b101000);
+
+        // Foreign note (F#2 = MIDI 42) disputes capo 0.
+        let fsharp2 = tuning::frequencies([42], 440.0)[0];
+        survey.tick(None);
+        survey.commit_settled(PluckId(20), fsharp2, fsharp2);
+        let disp = survey.status();
+        assert_eq!(disp.confirmed, Some(0));
+        assert!(disp.disputed);
+        assert_eq!(disp.observation_count, 1);
+        assert_eq!(disp.matched_count, 1);
+        assert_eq!(disp.unmatched_count, 0);
+        // Negative shift ties at 1 with capo 2 so margin is 0.
+        assert_eq!(disp.margin, 0);
+
+        // Negative shift (down-tuned -2 semitones across 4 strings) produces negative margin.
+        let mut down = Survey::new();
+        down.base = freqs;
+        for (i, m) in [38_u8, 43, 48, 53].into_iter().enumerate() {
+            let hz = tuning::frequencies([m], 440.0)[0];
+            down.tick(None);
+            down.commit_settled(PluckId(i as u64 + 1), hz, hz);
+        }
+        let down_status = down.status();
+        assert_eq!(down_status.confirmed, None);
+        assert!(down_status.margin < 0, "expected negative margin, got {}", down_status.margin);
         survey.assert_single_record_invariants();
     }
 }

@@ -54,6 +54,28 @@ let detected = tuner.detected_capo(); // None while unknown; Some(0) is open.
   the gated pitch even outside the target range. A full barre or uniform
   retuning can sound identical to a capo. This is not physical clamp detection,
   partial capo recognition or chord analysis.
+- `capo_status()` returns a `CapoStatus` snapshot with `confirmed`, `disputed`,
+  `runner_up`, `matched_count`, `unmatched_count`, `observation_count`,
+  `margin`, `matched_mask` and `distinguishing_mask` (all `Copy`, zero heap).
+- For fixed, already-shifted targets across 1–12 strings (manual capo or
+  arbitrary non-transposing tunings), construct `AutoTuner::<N>::new_fixed(0.0012)`
+  or call `set_auto_capo(false)` (`is_auto_capo()` reports the current mode).
+  Fixed mode skips `Survey`, `ForeignOrDisputed`, and `±55¢` rejection (using
+  the `±260¢` nearest-target window plus `WrongString` in manual mode, including
+  unison pairs), and preserves the flag across `targets_hz` changes. Toggling
+  `set_auto_capo` resets `Survey` and pitch continuity while preserving
+  `noise_floor_rms` and `targets_hz`. When any target is below 60 Hz, harmonic
+  partial search extends to `max_order = 10` for HPF missing-fundamental recovery.
+
+## Chromatic mode
+
+Use `Chromatic::new(0.0012)` with `ChromaticHop` for allocation-free 12-TET
+single-note tuning across `23.5..=1600.0 Hz` (`a4_hz` clamped to `415.0..=466.0`).
+It reuses `Tracker`'s adaptive noise gate, 3-hop acquisition, octave-jump
+challenger, and smoothing state machine without `Sources` or `Survey`, and
+returns `Decision::Locked` with `index = midi.clamp(0, 127) as usize`.
+Set `ignore_chime: true` only while a host chime is active so C6 (`1046.5 Hz`)
+continues to tune normally when quiet.
 
 ## Compatible six-string tracker
 
