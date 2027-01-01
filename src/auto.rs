@@ -432,12 +432,17 @@ impl<const N: usize> AutoTuner<N> {
                 // a low string with a stronger second partial.
                 let dominant_high = note.hz > 2.5 * hz
                     && note.amplitude.powi(2) >= power[(2.0 * hz / bin_hz).round() as usize];
-                if self.survey.confirmed.is_none()
-                    || manual_string.is_some()
-                    || (self.survey.disputed.is_none()
-                        && (dominant_high || (note.hz / hz - 1.0).abs() < 0.012)
-                        && Self::offset(note.hz, targets[slot]).is_some())
-                {
+                let same_pitch = (note.hz / hz - 1.0).abs() < 0.012;
+                let accept_note = if self.auto_capo {
+                    self.survey.confirmed.is_none()
+                        || manual_string.is_some()
+                        || (self.survey.disputed.is_none()
+                            && (dominant_high || same_pitch)
+                            && Self::offset(note.hz, targets[slot]).is_some())
+                } else {
+                    dominant_high || same_pitch
+                };
+                if accept_note {
                     return (Some(slot), note.hz, false, GateKind::Normal);
                 }
             }
@@ -1725,6 +1730,45 @@ mod tests {
                 matches!(d, Decision::Locked { index, cents, .. } if index == expected_idx && cents.abs() < 20.0),
                 "case {idx} (midi={midi}, hpf={hpf}): got {d:?}"
             );
+        }
+    }
+
+    #[test]
+    fn new_fixed_guitar_low_e_detuned_to_d2_never_misassigns_to_d3() {
+        let targets = tuning::frequencies(tuning::GUITAR, 440.0);
+        let d2 = targets[0] * 2.0_f64.powf(-200.0 / 1200.0);
+        let (power, bin_hz, rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            48_000.0,
+            &[(d2, 0.10), (d2 * 2.0, 0.08)],
+            0,
+        );
+        for manual in [None, Some(0)] {
+            let mut tuner = AutoTuner::<6>::new_fixed(0.0012);
+            let mut d = Decision::Silent;
+            for _ in 0..12 {
+                d = tuner.process(
+                    Hop {
+                        power: &power,
+                        bin_hz,
+                        rms,
+                        targets_hz: targets,
+                        manual,
+                        tolerance_cents: 5.0,
+                        noise_gate_rms: 0.004,
+                    },
+                    |_| false,
+                );
+            }
+            match d {
+                Decision::Locked { index, cents, .. } => {
+                    assert_eq!(index, 0, "manual={manual:?} must lock string 0 (E2), not D3");
+                    assert!(
+                        (cents - (-200.0)).abs() < 3.0,
+                        "manual={manual:?} expected ~-200c, got {cents}"
+                    );
+                }
+                other => panic!("manual={manual:?} expected Locked index 0, got {other:?}"),
+            }
         }
     }
 }

@@ -763,5 +763,6 @@ mod tests {
         assert_eq!(down_status.confirmed, None);
         assert!(down_status.margin < 0, "expected negative margin, got {}", down_status.margin);
         survey.assert_single_record_invariants();
+        down.assert_single_record_invariants();
     }
 }

@@ -2,9 +2,9 @@
 //! continuity state machine without `Sources` or `Survey`.
 use crate::{pitch::spectrum_in_range, Decision, Measurement, PluckPhase, Tracker, BINS};
 
-const MIN_HZ: f64 = 23.5;
-// Small (+0.5%) upper interpolation margin so 1600 Hz Hann-FFT peaks (~1600.016 Hz)
-// stay on order=1 instead of rejecting above max_hz.
+// Symmetric interpolation margins for the documented 23.5..=1600.0 Hz range so
+// boundary Hann-FFT peaks stay locked without dropouts or octave-halving.
+const MIN_HZ: f64 = 23.0;
 const MAX_HZ: f64 = 1608.0;
 const MAX_ORDER: u8 = 10;
 const A4_MIN_HZ: f64 = 415.0;
@@ -159,7 +159,7 @@ impl Chromatic {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn tone_power(hz: f64, bin_hz: f64, harmonics: &[usize]) -> [f64; BINS + 1] {
@@ -183,7 +183,11 @@ mod tests {
 
     /// Exact 4096-sample Hann / 8192-point FFT power spectrum (bins 0..=512)
     /// scaled by `4 / sum(window)^2` matching the documented host contract.
-    fn hann_8192_spectrum(sample_rate: f64, sines: &[(f64, f64)]) -> ([f64; BINS + 1], f64, f64) {
+    pub(crate) fn hann_8192_spectrum_at(
+        sample_rate: f64,
+        sines: &[(f64, f64)],
+        start_sample: usize,
+    ) -> ([f64; BINS + 1], f64, f64) {
         const WIN: usize = 4096;
         const FFT: usize = 8192;
         let mut samples = [0.0_f64; WIN];
@@ -191,9 +195,10 @@ mod tests {
         let mut rms_sq = 0.0_f64;
         for (n, dst) in samples.iter_mut().enumerate() {
             let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * n as f64 / (WIN - 1) as f64).cos());
+            let t = (start_sample + n) as f64 / sample_rate;
             let mut x = 0.0_f64;
             for &(hz, amp) in sines {
-                x += amp * (2.0 * std::f64::consts::PI * hz * n as f64 / sample_rate).sin();
+                x += amp * (2.0 * std::f64::consts::PI * hz * t).sin();
             }
             *dst = x * w;
             win_sum += w;
@@ -217,6 +222,10 @@ mod tests {
             *out = (re * re + im * im) * scale;
         }
         (power, sample_rate / FFT as f64, (rms_sq / WIN as f64).sqrt())
+    }
+
+    fn hann_8192_spectrum(sample_rate: f64, sines: &[(f64, f64)]) -> ([f64; BINS + 1], f64, f64) {
+        hann_8192_spectrum_at(sample_rate, sines, 0)
     }
 
     fn step(
@@ -303,7 +312,8 @@ mod tests {
             assert_eq!(tuner.midi(), Some(expected_midi as i32));
         }
 
-        // Below 23.5 Hz pure tone must return Noise; above 1600 Hz must never report a pitch > 1600 Hz.
+        // Below the 23.0 Hz lower margin (for 23.5 Hz) pure tones return Noise;
+        // above the 1608 Hz upper interpolation margin, 1700 Hz rejects cleanly.
         tuner.release();
         let mut sub = [0.0; BINS + 1];
         sub[10] = 1.0; // 20.0 Hz pure peak
@@ -318,6 +328,38 @@ mod tests {
             Decision::Noise
         );
         assert_eq!(tuner.pitch_hz(), None);
+    }
+
+    #[test]
+    fn hann_8192_lower_edge_23_5hz_locks_continuously_without_dropouts() {
+        for sr in [48_000.0_f64, 44_100.0_f64] {
+            let hop_samples = (sr * 0.020).round() as usize;
+            for hz in [23.5_f64, 23.55_f64] {
+                let mut tuner = Chromatic::new(0.0012);
+                let mut acquired = false;
+                for hop_i in 0..20 {
+                    let (power, bin_hz, rms) =
+                        hann_8192_spectrum_at(sr, &[(hz, 0.1)], hop_i * hop_samples);
+                    let d = step(&mut tuner, &power, bin_hz, rms, 440.0, 0.004, false, false);
+                    assert_ne!(
+                        d,
+                        Decision::Noise,
+                        "sr={sr} hz={hz} hop={hop_i} dropped to Noise"
+                    );
+                    if let Decision::Locked { index, hz: out_hz, .. } = d {
+                        acquired = true;
+                        assert_eq!(index, 18, "sr={sr} hz={hz} hop={hop_i} got index {index}");
+                        assert!(
+                            (out_hz - hz).abs() < 1.0,
+                            "sr={sr} hz={hz} hop={hop_i} got {out_hz} Hz"
+                        );
+                    } else if acquired {
+                        panic!("sr={sr} hz={hz} hop={hop_i} lost lock: {d:?}");
+                    }
+                }
+                assert!(acquired, "sr={sr} hz={hz} never acquired lock");
+            }
+        }
     }
 
     #[test]
