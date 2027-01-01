@@ -154,12 +154,22 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             6
         };
+        let max_target = self.survey.base.iter().copied().fold(0.0_f64, f64::max);
+        let capo_factor = if self.auto_capo { 2.0 } else { 1.0 };
+        let spectrum_cap = if hop.bin_hz > 0.0 {
+            510.0 * hop.bin_hz
+        } else {
+            1200.0
+        };
+        let max_hz = (max_target * capo_factor * 1.17)
+            .max(1200.0)
+            .min(spectrum_cap.max(1200.0));
         let pitch = spectrum_in_range(
             hop.power,
             hop.bin_hz,
             hop.noise_gate_rms,
             min_hz,
-            1200.0,
+            max_hz,
             max_order,
             false,
         );
@@ -187,6 +197,7 @@ impl<const N: usize> AutoTuner<N> {
         // Keep `Sources` off during manual string selection (intentional #3934 scope).
         let note = if N == 6
             && !low_target
+            && max_target * scale < 900.0
             && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz)
         {
             let targets = std::array::from_fn(|i| hop.targets_hz[i] * scale);
@@ -255,7 +266,12 @@ impl<const N: usize> AutoTuner<N> {
                 return hz;
             }
             let r = note.hz / hz;
-            let bin = |p: f64| hop.power[(p / hop.bin_hz).round() as usize];
+            let bin = |p: f64| {
+                hop.power
+                    .get((p / hop.bin_hz).round() as usize)
+                    .copied()
+                    .unwrap_or(0.0)
+            };
             let subharmonic = r > 1.9
                 && (r / r.round() - 1.0).abs() < 0.018
                 && (r > 2.5 || bin(note.hz) > bin(hz));
@@ -466,7 +482,11 @@ impl<const N: usize> AutoTuner<N> {
                 // A high pluck can outrank a body resonance, but not
                 // a low string with a stronger second partial.
                 let dominant_high = note.hz > 2.5 * hz
-                    && note.amplitude.powi(2) >= power[(2.0 * hz / bin_hz).round() as usize];
+                    && note.amplitude.powi(2)
+                        >= power
+                            .get((2.0 * hz / bin_hz).round() as usize)
+                            .copied()
+                            .unwrap_or(0.0);
                 let same_pitch = (note.hz / hz - 1.0).abs() < 0.012;
                 let accept_note = if self.auto_capo {
                     self.survey.confirmed.is_none()
@@ -2201,5 +2221,249 @@ mod tests {
         assert_eq!(d, Decision::Muted);
         assert_eq!(tuner.pitch_hz(), None);
         assert!(tuner.tracker.active().is_none());
+    }
+
+    #[test]
+    fn mandolin_standard_auto_capo_11_and_12_confirm_and_lock_all_strings() {
+        const MANDOLIN: [u8; 4] = [55, 62, 69, 76]; // G3, D4, A4, E5
+        let cases = [
+            (44_100.0_f64, 440.0_f64, 11_u8),
+            (44_100.0, 440.0, 12),
+            (48_000.0, 440.0, 11),
+            (48_000.0, 440.0, 12),
+            (48_000.0, 466.0, 12),
+            (44_100.0, 466.0, 12),
+        ];
+        for (sr, a4, capo) in cases {
+            let targets = tuning::frequencies(MANDOLIN, a4);
+            let mut tuner = AutoTuner::<4>::new(0.0012);
+            let mut spectra = Vec::with_capacity(4);
+            for (i, &note) in MANDOLIN.iter().enumerate() {
+                let shifted = note + capo;
+                let base_hz = tuning::frequencies([shifted], a4)[0];
+                // Offset string 3 slightly (+12c) so string_cents(3) checks non-zero accuracy too.
+                let hz = if i == 3 {
+                    base_hz * 2.0_f64.powf(12.0 / 1200.0)
+                } else {
+                    base_hz
+                };
+                let spec = crate::chromatic::tests::hann_8192_spectrum_at(
+                    sr,
+                    &[(hz, 0.10), (hz * 2.0, 0.05)],
+                    0,
+                );
+                spectra.push((hz, spec));
+            }
+            for (_hz, (power, bin_hz, rms)) in &spectra {
+                for _ in 0..16 {
+                    tuner.process(
+                        Hop {
+                            power,
+                            bin_hz: *bin_hz,
+                            rms: *rms,
+                            targets_hz: targets,
+                            manual: None,
+                            tolerance_cents: 5.0,
+                            noise_gate_rms: 0.004,
+                        },
+                        |_| false,
+                    );
+                }
+            }
+            assert_eq!(
+                tuner.detected_capo(),
+                Some(capo),
+                "sr={sr} a4={a4} capo={capo} failed to confirm: status={:?}",
+                tuner.capo_status()
+            );
+            let s3_cents = tuner
+                .string_cents(3)
+                .expect("string_cents(3) must be settled after capo confirmation");
+            assert!(
+                (s3_cents - 12.0).abs() < 1.0,
+                "sr={sr} a4={a4} capo={capo} string_cents(3)={s3_cents}, expected ~12.0"
+            );
+            for (i, &(hz, (ref power, bin_hz, rms))) in spectra.iter().enumerate() {
+                let expected = 1200.0 * (hz / (targets[i] * 2.0_f64.powf(capo as f64 / 12.0))).log2();
+                let mut d = Decision::Silent;
+                for _ in 0..12 {
+                    d = tuner.process(
+                        Hop {
+                            power,
+                            bin_hz,
+                            rms,
+                            targets_hz: targets,
+                            manual: None,
+                            tolerance_cents: 5.0,
+                            noise_gate_rms: 0.004,
+                        },
+                        |_| false,
+                    );
+                }
+                match d {
+                    Decision::Locked { index, cents, .. } => {
+                        assert_eq!(
+                            index, i,
+                            "sr={sr} a4={a4} capo={capo} string {i} locked wrong index {index}"
+                        );
+                        assert!(
+                            (cents - expected).abs() < 1.0,
+                            "sr={sr} a4={a4} capo={capo} string {i} cents={cents}, expected {expected}"
+                        );
+                    }
+                    other => panic!(
+                        "sr={sr} a4={a4} capo={capo} string {i} expected Locked, got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mandolin_standard_fixed_capo_12_locks_e6_at_44k1_48k() {
+        const SHIFTED: [u8; 4] = [67, 74, 81, 88]; // G4, D5, A5, E6
+        for sr in [44_100.0_f64, 48_000.0_f64] {
+            let targets = tuning::frequencies(SHIFTED, 440.0);
+            let mut tuner = AutoTuner::<4>::new_fixed(0.0012);
+            for (i, &target) in targets.iter().enumerate() {
+                let detunes: &[f64] = if i == 3 {
+                    &[-150.0, 0.0, 150.0]
+                } else {
+                    &[0.0]
+                };
+                for &detune in detunes {
+                    tuner.release();
+                    let hz = target * 2.0_f64.powf(detune / 1200.0);
+                    let (power, bin_hz, rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+                        sr,
+                        &[(hz, 0.10), (hz * 2.0, 0.05)],
+                        0,
+                    );
+                    let mut d = Decision::Silent;
+                    for _ in 0..12 {
+                        d = tuner.process(
+                            Hop {
+                                power: &power,
+                                bin_hz,
+                                rms,
+                                targets_hz: targets,
+                                manual: None,
+                                tolerance_cents: 5.0,
+                                noise_gate_rms: 0.004,
+                            },
+                            |_| false,
+                        );
+                    }
+                    match d {
+                        Decision::Locked { index, cents, .. } => {
+                            assert_eq!(
+                                index, i,
+                                "sr={sr} string {i} detune={detune} locked wrong index {index}"
+                            );
+                            assert!(
+                                (cents - detune).abs() < 1.0,
+                                "sr={sr} string {i} detune={detune} got cents={cents}"
+                            );
+                        }
+                        other => panic!(
+                            "sr={sr} string {i} detune={detune} expected Locked, got {other:?}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_register_6_string_no_oob_and_c6_target_locks() {
+        // High-register 6-string tuning including C6 (1046.50 Hz) and E6 (1318.51 Hz).
+        let targets = tuning::frequencies([64_u8, 69, 74, 79, 84, 88], 440.0);
+        let c6 = targets[4];
+        let e6 = targets[5];
+        let (c6_power, c6_bin_hz, c6_rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            48_000.0,
+            &[(c6, 0.10), (c6 * 2.0, 0.05)],
+            0,
+        );
+        let (e6_power, e6_bin_hz, e6_rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            44_100.0,
+            &[(e6, 0.10), (e6 * 2.0, 0.05)],
+            0,
+        );
+
+        let mut fixed = AutoTuner::<6>::new_fixed(0.0012);
+        for (expected_idx, power, bin_hz, rms) in [
+            (4_usize, &c6_power, c6_bin_hz, c6_rms),
+            (5_usize, &e6_power, e6_bin_hz, e6_rms),
+        ] {
+            fixed.release();
+            let mut d = Decision::Silent;
+            for _ in 0..12 {
+                d = fixed.process(
+                    Hop {
+                        power,
+                        bin_hz,
+                        rms,
+                        targets_hz: targets,
+                        manual: None,
+                        tolerance_cents: 5.0,
+                        noise_gate_rms: 0.004,
+                    },
+                    |_| false,
+                );
+            }
+            match d {
+                Decision::Locked { index, cents, .. } => {
+                    assert_eq!(index, expected_idx, "expected index {expected_idx}, got {d:?}");
+                    assert!(cents.abs() < 1.0, "index {expected_idx} expected ~0c, got {cents}");
+                }
+                other => panic!("expected Locked index {expected_idx}, got {other:?}"),
+            }
+        }
+
+        // Also ensure auto_capo path never panics on high-register 6-string spectra
+        // (and when max_target=800 Hz allows Sources, 2*hz/bin_hz > 512 is bounds-checked).
+        let mut auto = AutoTuner::<6>::new(0.0012);
+        for (power, bin_hz, rms) in [
+            (&c6_power, c6_bin_hz, c6_rms),
+            (&e6_power, e6_bin_hz, e6_rms),
+        ] {
+            for _ in 0..12 {
+                let _ = auto.process(
+                    Hop {
+                        power,
+                        bin_hz,
+                        rms,
+                        targets_hz: targets,
+                        manual: None,
+                        tolerance_cents: 5.0,
+                        noise_gate_rms: 0.004,
+                    },
+                    |_| false,
+                );
+            }
+        }
+
+        let mid_hi = tuning::frequencies([55_u8, 60, 64, 69, 74, 79], 440.0); // max G5 = 783.99 < 900
+        let (hi_power, hi_bin_hz, hi_rms) = crate::chromatic::tests::hann_8192_spectrum_at(
+            44_100.0,
+            &[(1500.0, 0.10)],
+            0,
+        );
+        let mut mid_hi_tuner = AutoTuner::<6>::new(0.0012);
+        for _ in 0..12 {
+            let _ = mid_hi_tuner.process(
+                Hop {
+                    power: &hi_power,
+                    bin_hz: hi_bin_hz,
+                    rms: hi_rms,
+                    targets_hz: mid_hi,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+        }
     }
 }

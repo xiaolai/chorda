@@ -69,7 +69,9 @@ let detected = tuner.detected_capo(); // None while unknown; Some(0) is open.
   continuity while preserving confirmed `Survey` capo history (e.g. after
   intentional input blanking). Harmonic partial search extends to `max_order = 10`
   when `!is_auto_capo()` with any target below 60 Hz, or when any target is
-  below 36 Hz.
+  below 36 Hz. For high-register tunings, the upper search ceiling expands
+  beyond `1200 Hz` to `max_target * (2.0 in auto-capo, 1.0 in fixed) * 1.17`
+  (bounded by `510 * bin_hz`).
 
 ## Chromatic mode
 
