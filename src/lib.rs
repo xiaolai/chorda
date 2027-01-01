@@ -1118,17 +1118,18 @@ impl Tracker {
                     }
                     note.count += 1;
                 }
-                let parent_in_range = nearest_target_cents(targets, p.hz) <= 205.0;
-                let keeps_locked = previous_hz > 0.0 && (f - previous_hz).abs() < 0.035 * previous_hz;
+                let parent_in_range = nearest_target_cents(targets, p.hz) <= 260.0;
+                let keeps_locked =
+                    previous_hz > 0.0 && (f - previous_hz).abs() < 0.035 * previous_hz;
                 if parent_in_range && !keeps_locked {
-                    if divisor == 2
-                        && odd_score == 0.0
-                        && !has_psd_sub_octave_support(psd, df, f, p.amp * p.amp)
-                    {
+                    if divisor == 2 && !has_psd_sub_octave_support(psd, df, f, p.amp * p.amp) {
                         continue;
                     }
-                    if divisor == 3 && !non_mult3 {
-                        continue;
+                    if divisor == 3 {
+                        let p2_ref = psd_peak_near(psd, df, 2.0 * f).max(p.amp * p.amp);
+                        if !non_mult3 || !has_psd_sub_octave_support(psd, df, f, p2_ref) {
+                            continue;
+                        }
                     }
                 }
                 note.hz /= weight;
@@ -2034,5 +2035,46 @@ mod tests {
             locked_hops > 0,
             "sharp weak-H1 A2 +100c ({f0:.2} Hz): never locked onto A2"
         );
+    }
+
+    #[test]
+    fn perfect_fifth_pair_never_fabricates_phantom_sub_octave() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let df = 48_000.0 / 8192.0;
+        // 3:2 fifth (222.656 Hz + 333.984 Hz equal-amplitude peaks, zero H1/H5).
+        let mut fifth_psd = [0.0; BINS + 1];
+        fifth_psd[38] = 1.0; // 38 * df = 222.656 Hz
+        fifth_psd[57] = 1.0; // 57 * df = 333.984 Hz
+        for manual in [None, Some(1)] {
+            let mut tracker = Tracker::new(0.0012);
+            for h_idx in 0..12 {
+                let mut h = hop(&fifth_psd);
+                h.targets_hz = targets;
+                h.manual = manual;
+                let d = tracker.process(h, |_| false);
+                if let Decision::Locked { hz, .. } = d {
+                    assert!(
+                        hz > 150.0,
+                        "manual={manual:?} hop={h_idx}: 3:2 fifth fabricated phantom sub-octave {d:?}"
+                    );
+                }
+            }
+        }
+        // Single bin-29 peak (169.922 Hz, 247.18c from D3): must never fold to unsupported 84.961 Hz.
+        let mut bin29_psd = [0.0; BINS + 1];
+        bin29_psd[29] = 1.0;
+        let mut tracker = Tracker::new(0.0012);
+        for h_idx in 0..12 {
+            let mut h = hop(&bin29_psd);
+            h.bin_hz = df;
+            h.targets_hz = targets;
+            let d = tracker.process(h, |_| false);
+            if let Decision::Locked { hz, .. } = d {
+                assert!(
+                    hz > 150.0,
+                    "hop={h_idx}: bin-29 single peak folded to unsupported sub-octave {d:?}"
+                );
+            }
+        }
     }
 }
