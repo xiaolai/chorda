@@ -64,8 +64,12 @@ let detected = tuner.detected_capo(); // None while unknown; Some(0) is open.
   the `±260¢` nearest-target window plus `WrongString` in manual mode, including
   unison pairs), and preserves the flag across `targets_hz` changes. Toggling
   `set_auto_capo` resets `Survey` and pitch continuity while preserving
-  `noise_floor_rms` and `targets_hz`. When any target is below 60 Hz, harmonic
-  partial search extends to `max_order = 10` for HPF missing-fundamental recovery.
+  `noise_floor_rms` and `targets_hz`. `noise_floor_rms()` returns the current
+  adaptive RMS floor estimate, and `release()` clears the active lock and pitch
+  continuity while preserving confirmed `Survey` capo history (e.g. after
+  intentional input blanking). Harmonic partial search extends to `max_order = 10`
+  when `!is_auto_capo()` with any target below 60 Hz, or when any target is
+  below 36 Hz.
 
 ## Chromatic mode
 

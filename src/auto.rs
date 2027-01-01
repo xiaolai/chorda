@@ -112,6 +112,19 @@ impl<const N: usize> AutoTuner<N> {
         self.pitch.as_ref().map(|s| s.primary)
     }
 
+    /// Current adaptive noise-floor estimate (RMS).
+    pub fn noise_floor_rms(&self) -> f32 {
+        self.tracker.noise_floor_rms
+    }
+
+    /// Clear active lock and pitch continuity while preserving `Survey` capo history.
+    pub fn release(&mut self) {
+        self.tracker.release();
+        self.pitch = None;
+        self.ringing = None;
+        self.attack = 0;
+    }
+
     pub fn process(&mut self, mut hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
         let manual_string = hop.manual;
         if self.survey.base != hop.targets_hz {
@@ -132,7 +145,12 @@ impl<const N: usize> AutoTuner<N> {
         } else {
             24.0
         };
-        let max_order = if low_target { 10 } else { 6 };
+        let very_low = self.survey.base.iter().any(|&t| t < 36.0);
+        let max_order = if (!self.auto_capo && low_target) || very_low {
+            10
+        } else {
+            6
+        };
         let pitch = spectrum_in_range(
             hop.power,
             hop.bin_hz,
@@ -173,7 +191,7 @@ impl<const N: usize> AutoTuner<N> {
                 hop.bin_hz,
                 &targets,
                 previous,
-                (manual_string.is_none() && self.detected_capo().is_some())
+                (manual_string.is_none() && (!self.auto_capo || self.detected_capo().is_some()))
                     .then_some(hop.noise_gate_rms),
             )
         } else {
@@ -1945,6 +1963,141 @@ mod tests {
         assert!(
             matches!(d, Decision::Locked { index: 3, cents, .. } if cents.abs() < 2.0),
             "expected final G3 lock near 0c over 50 Hz hum, got {d:?}"
+        );
+    }
+
+    #[test]
+    fn noise_floor_rms_adapts_upward_and_downward() {
+        let mut tuner = AutoTuner::<4>::new(0.0012);
+        let initial = tuner.noise_floor_rms();
+        assert!((initial - 0.0012).abs() < 1e-7);
+
+        let silent = [0.0; 513];
+        let targets = tuning::frequencies(tuning::UKULELE, 440.0);
+        for _ in 0..5 {
+            let d = tuner.process(
+                Hop {
+                    power: &silent,
+                    bin_hz: 48_000.0 / 8192.0,
+                    rms: 0.010,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+            assert_eq!(d, Decision::Noise);
+        }
+        let raised = tuner.noise_floor_rms();
+        assert!(
+            raised > initial,
+            "expected noise_floor_rms to rise above {initial}, got {raised}"
+        );
+
+        for _ in 0..5 {
+            let d = tuner.process(
+                Hop {
+                    power: &silent,
+                    bin_hz: 48_000.0 / 8192.0,
+                    rms: 0.0002,
+                    targets_hz: targets,
+                    manual: None,
+                    tolerance_cents: 5.0,
+                    noise_gate_rms: 0.004,
+                },
+                |_| false,
+            );
+            assert_eq!(d, Decision::Silent);
+        }
+        let lowered = tuner.noise_floor_rms();
+        assert!(
+            lowered < raised,
+            "expected noise_floor_rms to drop below {raised}, got {lowered}"
+        );
+    }
+
+    #[test]
+    fn release_clears_active_lock_and_preserves_confirmed_capo() {
+        let base = tuning::GUITAR;
+        let mut tuner = AutoTuner::<6>::new(0.0012);
+        for note in base {
+            pluck(&mut tuner, base, note + 2, None, false);
+        }
+        assert_eq!(tuner.detected_capo(), Some(2));
+        assert!(tuner.pitch_hz().is_some());
+        assert!(tuner.tracker.active().is_some());
+        let saved_cents = tuner.string_cents(0);
+        assert!(saved_cents.is_some());
+
+        tuner.release();
+        assert_eq!(tuner.pitch_hz(), None);
+        assert_eq!(tuner.ringing, None);
+        assert_eq!(tuner.attack, 0);
+        assert!(tuner.tracker.active().is_none());
+        assert_eq!(tuner.detected_capo(), Some(2));
+        assert_eq!(tuner.capo(), 2);
+        assert_eq!(tuner.string_cents(0), saved_cents);
+
+        let hz = tuning::frequencies([base[5] + 2], 440.0)[0];
+        let after = feed(&mut tuner, base, [hz], None, false);
+        assert_eq!(after, Decision::Identifying);
+        assert_eq!(tuner.detected_capo(), Some(2));
+    }
+
+    #[test]
+    fn auto_capo_four_string_bass_at_or_above_36hz_keeps_max_order_6() {
+        let base = tuning::BASS; // E1 = 41.20 Hz >= 36.0 Hz
+        let targets = tuning::frequencies(base, 440.0);
+        let e1 = targets[0];
+        assert!(e1 >= 36.0 && e1 < 60.0);
+        let bin_hz = 48_000.0 / 8192.0;
+        let mut power = [0.0; 513];
+        for h in 7..=10 {
+            let k = (e1 * h as f64 / bin_hz).round() as usize;
+            power[k] = 1.0;
+        }
+
+        let mut auto_tuner = AutoTuner::<4>::new(0.0012);
+        auto_tuner.process(
+            Hop {
+                power: &power,
+                bin_hz,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        let auto_hz = auto_tuner
+            .pitch_hz()
+            .expect("auto_capo should still detect an upper subharmonic");
+        assert!(
+            (auto_hz - e1).abs() > 10.0,
+            "auto_capo E1 >= 36 Hz must keep max_order=6 (got {auto_hz} Hz near E1={e1} Hz)"
+        );
+
+        let mut fixed_tuner = AutoTuner::<4>::new_fixed(0.0012);
+        fixed_tuner.process(
+            Hop {
+                power: &power,
+                bin_hz,
+                rms: 0.1,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 5.0,
+                noise_gate_rms: 0.004,
+            },
+            |_| false,
+        );
+        let fixed_hz = fixed_tuner
+            .pitch_hz()
+            .expect("fixed mode should recover E1 from harmonics 7..=10");
+        assert!(
+            (fixed_hz - e1).abs() < 1.0,
+            "fixed mode low_target must use max_order=10 (got {fixed_hz} Hz, want {e1} Hz)"
         );
     }
 }
