@@ -10,7 +10,9 @@ mod pitch;
 mod source;
 pub use auto::{tuning, AutoTuner, CapoStatus};
 pub use chromatic::{Chromatic, ChromaticHop};
-use harmonics::{has_psd_sub_octave_support, psd_peak_near, HarmonicConsensus};
+use harmonics::{
+    has_psd_sub_octave_support, has_psd_sub_twelfth_support, psd_peak_near, HarmonicConsensus,
+};
 pub use meter::{DisplayMeter, MeterConfig, MeterInput, MeterReading};
 use source::Sources;
 
@@ -963,9 +965,16 @@ impl Tracker {
         let peaks = &peaks[..n];
         let mut best = Note::default();
         for p in peaks {
-            // The second or third partial may be much louder than the fundamental.
-            for divisor in 1..=3 {
+            // The second, third, or fifth partial may dominate on wound low strings
+            // whose fundamental is strongly attenuated by the body.
+            for divisor in [1usize, 2, 3, 5] {
+                if divisor == 5 && p.hz < 340.0 {
+                    continue;
+                }
                 let f = p.hz / divisor as f64;
+                if divisor == 5 && f > 130.0 {
+                    continue;
+                }
                 let mut index = 0;
                 let mut distance = f64::INFINITY;
                 for (j, target) in targets.iter().enumerate() {
@@ -1024,13 +1033,50 @@ impl Tracker {
                 let parent_in_range = nearest_target_cents(targets, p.hz) <= 260.0;
                 let keeps_locked =
                     previous_hz > 0.0 && (f - previous_hz).abs() < 0.035 * previous_hz;
-                if parent_in_range && !keeps_locked {
+                if !keeps_locked {
                     if divisor == 2 && !has_psd_sub_octave_support(psd, df, f, p.amp * p.amp) {
-                        continue;
+                        if parent_in_range {
+                            continue;
+                        }
+                        // Even when p.hz is above the top string (e.g. 6E H5 at 405..415 Hz),
+                        // reject a lone phantom p.hz/2 hit if p.hz is actually a higher harmonic
+                        // (3, 4, or 5) of a real lower target with aligned companion partials.
+                        let has_fundamental_peak = peaks
+                            .iter()
+                            .any(|q| (q.hz / f - 1.0).abs() <= 0.018);
+                        let p_is_higher_harmonic = !has_fundamental_peak
+                            && [3usize, 4, 5].into_iter().any(|m| {
+                                let f_low = p.hz / m as f64;
+                                if nearest_target_cents(targets, f_low) > 260.0 {
+                                    return false;
+                                }
+                                let companion_hits = peaks
+                                    .iter()
+                                    .filter(|q| {
+                                        let h = (q.hz / f_low).round();
+                                        (1.0..=6.0).contains(&h)
+                                            && h as usize != m
+                                            && q.amp >= p.amp * 0.12
+                                            && (q.hz / h - f_low).abs() <= 0.018 * f_low
+                                    })
+                                    .count();
+                                companion_hits >= 2
+                            });
+                        if p_is_higher_harmonic {
+                            continue;
+                        }
                     }
-                    if divisor == 3 {
+                    if parent_in_range && divisor == 3 {
                         let p2_ref = psd_peak_near(psd, df, 2.0 * f).max(p.amp * p.amp);
                         if !non_mult3 || !has_psd_sub_octave_support(psd, df, f, p2_ref) {
+                            continue;
+                        }
+                    }
+                    if divisor == 5 {
+                        let p2_ref = psd_peak_near(psd, df, 2.0 * f).max(p.amp * p.amp);
+                        let supported = has_psd_sub_twelfth_support(psd, df, f, p.amp * p.amp)
+                            || (non_mult3 && has_psd_sub_octave_support(psd, df, f, p2_ref));
+                        if note.count < 3 || !supported {
                             continue;
                         }
                     }
@@ -1074,6 +1120,26 @@ impl Tracker {
                     let guard_b =
                         distance <= 45.0 && d_half <= 45.0 && f_rising && !f_half_odd_rising;
                     if !guard_a && !guard_b {
+                        note.score *= 0.25;
+                    }
+                }
+                // Symmetric sub-twelfth (f / 3) penalty so a low string's strong 3rd
+                // harmonic (e.g. 6E x 3 = 232..247 Hz) never hijacks 2B (246.94 Hz).
+                let f_third = f / 3.0;
+                let d_third = nearest_target_cents(targets, f_third);
+                if d_third <= 260.0 && has_psd_sub_twelfth_support(psd, df, f_third, p_ref) {
+                    let f_rising = peaks
+                        .iter()
+                        .any(|q| (q.hz / f - 1.0).abs() < 0.012 && q.rise > 0.0);
+                    let f_third_non3_rising = peaks.iter().any(|q| {
+                        ((q.hz / (2.0 * f_third) - 1.0).abs() < 0.012
+                            || (q.hz / (4.0 * f_third) - 1.0).abs() < 0.012
+                            || (q.hz / (5.0 * f_third) - 1.0).abs() < 0.012)
+                            && q.rise > 0.0
+                    });
+                    let fresh_upper_pluck =
+                        distance <= 45.0 && d_third <= 45.0 && f_rising && !f_third_non3_rising;
+                    if !fresh_upper_pluck {
                         note.score *= 0.25;
                     }
                 }
@@ -2105,5 +2171,60 @@ mod tests {
         h.targets_hz = targets;
         assert_eq!(tracker.process(h, |_| false), Decision::Identifying);
         assert_eq!(tracker.process(hop(&blip_psd), |_| false), Decision::Identifying);
+    }
+
+    #[test]
+    fn missing_h1_6e_with_dominant_h5_and_h3_locks_s6_never_s2_or_s3() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        // (a) Dominant H5 (412 Hz) with missing H1: never phantom H5/2 (S3 = 206 Hz).
+        let mut tracker = Tracker::new(0.0012);
+        let h5_dom = hann_spectrum(
+            &[(164.8, -10.0), (247.2, -11.0), (329.6, -15.0), (412.0, 0.0)],
+            1e-8,
+        );
+        let mut locked = None;
+        for _ in 0..6 {
+            let mut h = hop(&h5_dom);
+            h.targets_hz = targets;
+            if let Decision::Locked { index, hz, .. } = tracker.process(h, |_| false) {
+                locked = Some((index, hz));
+            }
+        }
+        assert_eq!(locked.map(|(i, _)| i), Some(0), "expected S6 (0), got {locked:?}");
+
+        // (b) 6E -120c (76.8 Hz) with dominant H3 (230.4 Hz) + H2/H4/H5: never hijack to S2.
+        let mut tracker2 = Tracker::new(0.0012);
+        let h3_dom = hann_spectrum(
+            &[
+                (76.8, -14.0),
+                (153.6, -4.0),
+                (230.4, 0.0),
+                (307.2, -5.0),
+                (384.0, -8.0),
+            ],
+            1e-8,
+        );
+        let mut locked2 = None;
+        for _ in 0..6 {
+            let mut h = hop(&h3_dom);
+            h.targets_hz = targets;
+            if let Decision::Locked { index, hz, .. } = tracker2.process(h, |_| false) {
+                locked2 = Some((index, hz));
+            }
+        }
+        assert_eq!(locked2.map(|(i, _)| i), Some(0), "expected S6 (0), got {locked2:?}");
+
+        // (c) Pure 2B pluck (246.94 Hz + 493.88 Hz + 740.82 Hz) locks S2 cleanly.
+        let mut tracker3 = Tracker::new(0.0012);
+        let pure_2b = hann_spectrum(&[(246.94, 0.0), (493.88, -6.0), (740.82, -12.0)], 1e-8);
+        let mut locked3 = None;
+        for _ in 0..6 {
+            let mut h = hop(&pure_2b);
+            h.targets_hz = targets;
+            if let Decision::Locked { index, .. } = tracker3.process(h, |_| false) {
+                locked3 = Some(index);
+            }
+        }
+        assert_eq!(locked3, Some(4), "expected pure 2B to lock S2 (4), got {locked3:?}");
     }
 }

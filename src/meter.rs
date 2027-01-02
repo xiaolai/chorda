@@ -48,7 +48,7 @@ impl Default for MeterConfig {
             one_euro_min_cutoff: 0.75,
             one_euro_beta: 0.06,
             one_euro_d_cutoff: 1.0,
-            detent_step: 0.22,
+            detent_step: 0.25,
             detent_accum_us: 80_000,
             decay_freeze_min_hold_us: 400_000,
             decay_freeze_rms_ratio: 0.18,
@@ -82,6 +82,7 @@ pub struct MeterReading {
     pub display_cents: f64,
     pub settled: bool,
     pub in_tune_confirmed: bool,
+    pub in_tune_progress: f32,
     pub decay_frozen: bool,
     pub chime_triggered: bool,
     pub tuned_mask: u16,
@@ -316,6 +317,11 @@ impl DisplayMeter {
                 display_cents: self.frozen_display_cents,
                 settled: true,
                 in_tune_confirmed: self.frozen_in_tune_confirmed,
+                in_tune_progress: if self.frozen_in_tune_confirmed {
+                    1.0
+                } else {
+                    0.0
+                },
                 decay_frozen: true,
                 chime_triggered: false,
                 tuned_mask: self.tuned_mask,
@@ -366,63 +372,87 @@ impl DisplayMeter {
             self.cfg.confirm_stay_hysteresis_cents
         };
 
-        // Visual confirmation uses Schmitt-trigger hysteresis: narrow settled entry on
-        // instantaneous cents, slightly wider hold that still rejects real peg ramps or jumps.
-        let confirmed = if !self.in_tune_confirmed_hold {
-            settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol
+        let in_zone_steady =
+            settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol;
+        let reconfirm_us = (self.cfg.in_tune_confirm_us / 2).max(self.cfg.detent_accum_us);
+        let required_confirm_us = if is_latched {
+            reconfirm_us
         } else {
-            eff_abs <= tol + stay_margin
+            self.cfg.in_tune_confirm_us
+        };
+
+        // Synchronize visual confirmation with the dwell hold so transient pass-throughs
+        // cannot flash green before settling for `required_confirm_us`.
+        let confirmed = if !self.in_tune_confirmed_hold {
+            if in_zone_steady {
+                self.in_tune_accum_us = self
+                    .in_tune_accum_us
+                    .saturating_add(self.cfg.hop_dt_us)
+                    .min(self.cfg.in_tune_confirm_us);
+            } else {
+                self.in_tune_accum_us = 0;
+            }
+            in_zone_steady && self.in_tune_accum_us >= required_confirm_us
+        } else {
+            let stay_ok = eff_abs <= tol + stay_margin
                 && instant_abs <= tol + stay_margin + 0.5
                 && !instant_ramping_out
                 && self.last_step_abs <= self.cfg.confirm_stay_max_step_cents
-                && self.last_recent_drift_cps <= self.cfg.stability_max_recent_slope_cps
+                && self.last_recent_drift_cps <= self.cfg.stability_max_recent_slope_cps;
+            if !stay_ok {
+                self.in_tune_accum_us = 0;
+            } else if in_zone_steady {
+                self.in_tune_accum_us = self
+                    .in_tune_accum_us
+                    .saturating_add(self.cfg.hop_dt_us)
+                    .min(self.cfg.in_tune_confirm_us);
+            }
+            stay_ok
         };
         self.in_tune_confirmed_hold = confirmed;
 
-        // Latch & chime accumulator strictly requires settled, non-ramping, in-tolerance
-        // instantaneous readings so moving peg turns can never false-latch or chime.
+        // Latch & chime trigger strictly on unlatched strings reaching the full
+        // `in_tune_confirm_us` dwell with steady, non-ramping in-tolerance readings.
         let mut chime_triggered = false;
         if let Some(bit) = valid_string_bit {
             if !is_latched {
                 self.out_of_tune_accum_us = 0;
-                if settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol + 0.4 {
-                    self.in_tune_accum_us =
-                        self.in_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
-                    if self.in_tune_accum_us >= self.cfg.in_tune_confirm_us {
-                        self.tuned_mask |= bit;
-                        is_latched = true;
-                        if self.chime_cooldown_rem_us == 0 {
-                            chime_triggered = true;
-                            self.chime_cooldown_rem_us = self.cfg.chime_cooldown_us;
-                        }
+                if in_zone_steady && self.in_tune_accum_us >= self.cfg.in_tune_confirm_us {
+                    self.tuned_mask |= bit;
+                    is_latched = true;
+                    if self.chime_cooldown_rem_us == 0 {
+                        chime_triggered = true;
+                        self.chime_cooldown_rem_us = self.cfg.chime_cooldown_us;
                     }
-                } else if !confirmed || !settled || instant_ramping_out || instant_abs > tol {
-                    self.in_tune_accum_us = 0;
                 }
-            } else {
-                self.in_tune_accum_us = 0;
-                if eff_abs > tol + self.cfg.unlatch_hysteresis_cents {
-                    self.out_of_tune_accum_us =
-                        self.out_of_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
-                    if self.out_of_tune_accum_us >= self.cfg.unlatch_hold_us {
-                        self.tuned_mask &= !bit;
-                        is_latched = false;
-                        self.out_of_tune_accum_us = 0;
-                    }
-                } else {
+            } else if eff_abs > tol + self.cfg.unlatch_hysteresis_cents {
+                self.out_of_tune_accum_us =
+                    self.out_of_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
+                if self.out_of_tune_accum_us >= self.cfg.unlatch_hold_us {
+                    self.tuned_mask &= !bit;
+                    is_latched = false;
                     self.out_of_tune_accum_us = 0;
                 }
+            } else {
+                self.out_of_tune_accum_us = 0;
             }
-        } else if settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol + 0.4 {
-            self.in_tune_accum_us = self.in_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
-        } else if !confirmed || !settled || instant_ramping_out || instant_abs > tol {
-            self.in_tune_accum_us = 0;
         }
 
-        let detent_engage = confirmed
-            && (is_latched || self.in_tune_accum_us >= self.cfg.detent_accum_us)
-            && eff_abs <= tol + self.cfg.confirm_stay_hysteresis_cents;
-        let display_cents = self.step_detent(detent_engage);
+        // Engage detent ramp smoothly during dwell, then pin dead-center 0.0c on
+        // every confirmed green hop so the needle never creeps or wobbles while green.
+        let detent_engage =
+            confirmed || (in_zone_steady && self.in_tune_accum_us >= self.cfg.detent_accum_us);
+        let display_cents = if confirmed {
+            self.detent_weight = 1.0;
+            0.0
+        } else {
+            self.step_detent(detent_engage)
+        };
+        let in_tune_progress = if confirmed {
+            1.0
+        } else {
+            (self.in_tune_accum_us as f32 / required_confirm_us.max(1) as f32).clamp(0.0, 1.0)
+        };
 
         // Confirmed-only late-decay freeze: never freeze an out-of-tune reading.
         if confirmed
@@ -442,6 +472,7 @@ impl DisplayMeter {
             display_cents,
             settled,
             in_tune_confirmed: confirmed,
+            in_tune_progress,
             decay_frozen: self.decay_frozen,
             chime_triggered,
             tuned_mask: self.tuned_mask,
@@ -610,5 +641,27 @@ mod tests {
         assert_eq!(dir, 2);
         assert!(!confirmed);
         assert!((disp - 4.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn visual_confirmation_waits_for_dwell_and_pins_zero_display_cents() {
+        let mut meter = DisplayMeter::default();
+        let mut first_confirm_hop = None;
+        for hop in 0..20 {
+            let r = meter.update(inp(1.8, 0.08, 3.0, hop == 0));
+            if hop < 10 {
+                assert!(!r.in_tune_confirmed, "hop {hop} flashed green before 200ms dwell");
+            }
+            if r.in_tune_confirmed {
+                if first_confirm_hop.is_none() {
+                    first_confirm_hop = Some(hop);
+                }
+                assert_eq!(r.display_cents, 0.0, "hop {hop} wobbled while confirmed green");
+                assert_eq!(r.in_tune_progress, 1.0);
+            } else if hop >= 4 {
+                assert!(r.in_tune_progress > 0.0 && r.in_tune_progress < 1.0);
+            }
+        }
+        assert!(first_confirm_hop.is_some(), "expected steady +1.8c to confirm");
     }
 }

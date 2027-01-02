@@ -162,6 +162,114 @@ pub fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> boo
     }
 }
 
+/// Checks raw PSD non-multiple-of-3 partials (`H1`, `H2`, `H4`, `H5`) below a
+/// candidate `p3 = 3 * f0` peak so a strong `6E` 3rd harmonic (`232–247 Hz`) cannot
+/// impersonate `2B`, while a genuine `2B` pluck (`H1+H2+H3` only) stays unpenalized.
+pub fn has_psd_sub_twelfth_support(psd: &[f64], df: f64, f0: f64, p3: f64) -> bool {
+    if !f0.is_finite()
+        || f0 < 40.0
+        || !df.is_finite()
+        || df <= 0.0
+        || !p3.is_finite()
+        || p3 <= 0.0
+        || psd.len() < 16
+    {
+        return false;
+    }
+    let in_mains_band = (46.0..=64.0).contains(&f0);
+    let mut ih_vals = [0.0_f64; 3];
+    for (slot, m) in ih_vals.iter_mut().zip([2.5_f64, 3.5, 4.5]) {
+        let idx = (m * f0 / df).round();
+        if idx.is_finite() && idx >= 0.0 && (idx as usize) < psd.len() {
+            let v = psd[idx as usize];
+            if v.is_finite() && v > 0.0 {
+                *slot = v;
+            }
+        }
+    }
+    ih_vals.sort_unstable_by(f64::total_cmp);
+    let nf_ih = ih_vals[1].max(1e-18);
+
+    let mut ok_count = 0u8;
+    let mut power_sum = 0.0_f64;
+    for (h, min_rel, tol_cents) in [
+        (1usize, 1e-3_f64, 28.0_f64),
+        (2, 1e-3, 28.0),
+        (4, 5e-4, 32.0),
+        (5, 5e-4, 32.0),
+    ] {
+        if h == 1 && in_mains_band {
+            continue;
+        }
+        let exp = h as f64 * f0;
+        let est = exp / df;
+        if !est.is_finite() || est < 3.0 || est > (psd.len() - 3) as f64 {
+            continue;
+        }
+        let k_est = est.round() as usize;
+        if k_est < 3 || k_est + 2 >= psd.len() {
+            continue;
+        }
+        let lo = k_est.saturating_sub(2);
+        let hi = (k_est + 2).min(psd.len() - 3);
+        let mut kb = lo;
+        for k in (lo + 1)..=hi {
+            if psd[k] > psd[kb] {
+                kb = k;
+            }
+        }
+        if kb < 2 {
+            continue;
+        }
+        let p = psd[kb];
+        if !p.is_finite()
+            || p <= 0.0
+            || p <= psd[kb - 1]
+            || p < psd[kb + 1]
+            || p <= psd[kb - 2]
+            || p <= psd[kb + 2]
+        {
+            continue;
+        }
+        let f_peak = interpolate_peak_hz(psd, df, kb, p);
+        if !f_peak.is_finite() || f_peak <= 0.0 {
+            continue;
+        }
+        let cents = (f_peak / exp).log2().abs() * 1200.0;
+        if !cents.is_finite() || cents > tol_cents {
+            continue;
+        }
+        let mut vals = [0.0_f64; 4];
+        let mut m = 0usize;
+        for off in [-4isize, -3, 3, 4] {
+            let idx = kb as isize + off;
+            if idx >= 0 && (idx as usize) < psd.len() {
+                let v = psd[idx as usize];
+                if v.is_finite() && v >= 0.0 {
+                    vals[m] = v;
+                    m += 1;
+                }
+            }
+        }
+        let nf_loc = if m == 0 {
+            1e-18
+        } else {
+            vals[..m].sort_unstable_by(f64::total_cmp);
+            let med = if m % 2 == 1 {
+                vals[m / 2]
+            } else {
+                0.5 * (vals[m / 2 - 1] + vals[m / 2])
+            };
+            med.max(1e-18)
+        };
+        if p >= nf_loc * 3.0 && (h == 1 || p >= nf_ih * 8.0) && p >= p3 * min_rel {
+            ok_count += 1;
+            power_sum += p;
+        }
+    }
+    ok_count >= 2 && power_sum >= 0.08 * p3
+}
+
 /// Zero-allocation weighted fundamental estimator that excludes a
 /// body-resonance-coupled `H1` outlier when `H2` and `H3`/`H4` agree.
 #[derive(Clone, Copy, Debug, Default)]
@@ -583,5 +691,35 @@ mod tests {
         psd[38] = 1.0; // 222.656 Hz
         psd[57] = 1.0; // 333.984 Hz
         assert!(!has_psd_sub_octave_support(&psd, df, 111.328, 1.0));
+    }
+
+    #[test]
+    fn sub_twelfth_support_accepts_6e_and_rejects_pure_2b() {
+        let df = 48_000.0 / 8192.0;
+        let add_peak = |psd: &mut [f64; 513], hz: f64, amp: f64| {
+            let exact = hz / df;
+            let k = exact.round() as usize;
+            let p = amp * amp;
+            for off in -2isize..=2 {
+                let idx = (k as isize + off).clamp(0, 512) as usize;
+                let dist = idx as f64 - exact;
+                psd[idx] += p * (-2.2 * dist * dist).exp();
+            }
+        };
+        // Low 6E with weak H1 and strong H2/H3/H4/H5.
+        let mut e6 = [1e-10; 513];
+        add_peak(&mut e6, 82.4, 0.15);
+        add_peak(&mut e6, 164.8, 0.6);
+        add_peak(&mut e6, 247.2, 1.0);
+        add_peak(&mut e6, 329.6, 0.4);
+        add_peak(&mut e6, 412.0, 0.9);
+        assert!(has_psd_sub_twelfth_support(&e6, df, 82.4, 1.0));
+
+        // Pure 2B pluck (only H1=246.9, H2=493.9, H3=740.8).
+        let mut b2 = [1e-10; 513];
+        add_peak(&mut b2, 246.94, 1.0);
+        add_peak(&mut b2, 493.88, 0.5);
+        add_peak(&mut b2, 740.82, 0.25);
+        assert!(!has_psd_sub_twelfth_support(&b2, df, 82.31, 1.0));
     }
 }
