@@ -1,6 +1,6 @@
 [package]
 name = "chorda"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Allocation-free fretted string tuning and capo detection from a power spectrum"

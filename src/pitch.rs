@@ -1,4 +1,6 @@
 //! Target-free pitch evidence from a single Hann-windowed spectrum.
+use crate::harmonics::HarmonicConsensus;
+
 pub(crate) struct Spectrum {
     pub primary: f64,
     pub amplitude: f64,
@@ -97,8 +99,7 @@ pub(crate) fn spectrum_in_range(
                 continue;
             }
             let mut score = 0.0;
-            let mut sum = 0.0;
-            let mut weight = 0.0;
+            let mut consensus = HarmonicConsensus::new();
             let mut matched = 0_u8;
             let mut amplitude = 0.0_f64;
             for &(hz, amp) in peaks {
@@ -114,8 +115,7 @@ pub(crate) fn spectrum_in_range(
                 // The first few partials refine weak, poorly resolved bass
                 // fundamentals. Higher partials tend to stretch sharp.
                 let w = amp * h.min(4.0 / h);
-                weight += w;
-                sum += w * hz / h;
+                consensus.push(h as usize, hz / h, w);
             }
             // High harmonic orders (and lone peaks above max_hz in wide-order
             // mode) need at least two aligned partials so a single upper peak
@@ -125,7 +125,7 @@ pub(crate) fn spectrum_in_range(
             }
             if score > best {
                 best = score;
-                answer = Some((sum / weight, amplitude, matched, score));
+                answer = Some((consensus.resolve(), amplitude, matched, score));
             }
         }
     }

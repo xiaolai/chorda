@@ -4,13 +4,21 @@
 
 mod auto;
 mod chromatic;
+pub mod harmonics;
+pub mod meter;
 mod pitch;
 mod source;
 pub use auto::{tuning, AutoTuner, CapoStatus};
 pub use chromatic::{Chromatic, ChromaticHop};
+use harmonics::{has_psd_sub_octave_support, psd_peak_near, HarmonicConsensus};
+pub use meter::{DisplayMeter, MeterConfig, MeterInput, MeterReading};
 use source::Sources;
 
 const BINS: usize = 512;
+const EXTREME_DETUNE_CENTS: f64 = 150.0;
+const EXTREME_DETUNE_HOLD_HOPS: u8 = 3;
+const MIDPOINT_HYSTERESIS_EXIT_CENTS: f64 = 285.0;
+const MIDPOINT_HYSTERESIS_MARGIN_CENTS: f64 = 60.0;
 
 /// Input for one 20 ms hop. Targets are positive Hz, in the caller's string order.
 pub struct Hop<'a, const N: usize = 6> {
@@ -224,6 +232,8 @@ pub struct Tracker {
     challenger: Option<Candidate>,
     /// Consecutive non-matching hops against `active` (retires chaotic immortal `active` at 3).
     miss_streak: u8,
+    extreme_detune_hops: u8,
+    extreme_detune_slot: Option<usize>,
     pub noise_floor_rms: f32,
     pub measurement: Option<Measurement>,
 }
@@ -238,6 +248,8 @@ impl Tracker {
             active: None,
             challenger: None,
             miss_streak: 0,
+            extreme_detune_hops: 0,
+            extreme_detune_slot: None,
             noise_floor_rms,
             measurement: None,
         }
@@ -256,6 +268,8 @@ impl Tracker {
         self.active = None;
         self.challenger = None;
         self.miss_streak = 0;
+        self.extreme_detune_hops = 0;
+        self.extreme_detune_slot = None;
         self.measurement = None;
     }
 
@@ -264,6 +278,8 @@ impl Tracker {
         self.active = None;
         self.challenger = None;
         self.miss_streak = 0;
+        self.extreme_detune_hops = 0;
+        self.extreme_detune_slot = None;
         self.sources = Sources::default();
         self.measurement = None;
     }
@@ -313,6 +329,25 @@ impl Tracker {
         if self.sources.is_tail(note.index) {
             self.suppress_tail();
             return Decision::Identifying;
+        }
+        let prev_locked_slot = self.locked_pair().map(|(s, _)| s);
+        let raw_cents = 1200.0 * (note.hz / hop.targets_hz[note.index]).log2();
+        if manual_string.is_none()
+            && prev_locked_slot != Some(note.index)
+            && raw_cents.abs() > EXTREME_DETUNE_CENTS
+        {
+            if self.extreme_detune_slot == Some(note.index) {
+                self.extreme_detune_hops = self.extreme_detune_hops.saturating_add(1);
+            } else {
+                self.extreme_detune_slot = Some(note.index);
+                self.extreme_detune_hops = 1;
+            }
+            if self.extreme_detune_hops < EXTREME_DETUNE_HOLD_HOPS {
+                return Decision::Identifying;
+            }
+        } else {
+            self.extreme_detune_hops = 0;
+            self.extreme_detune_slot = None;
         }
         self.measurement = Some(Measurement {
             hz: note.hz,
@@ -862,154 +897,6 @@ fn nearest_target_cents(targets: &[f64; 6], f: f64) -> f64 {
     best
 }
 
-fn psd_peak_near(psd: &[f64], df: f64, f0: f64) -> f64 {
-    if !f0.is_finite() || f0 <= 0.0 || !df.is_finite() || df <= 0.0 || psd.is_empty() {
-        return 0.0;
-    }
-    let est = f0 / df;
-    if !est.is_finite() || est < 0.0 || est >= psd.len() as f64 {
-        return 0.0;
-    }
-    let k_est = est.round() as usize;
-    let lo = k_est.saturating_sub(2);
-    let hi = (k_est + 2).min(psd.len() - 1);
-    let mut max_p = 0.0_f64;
-    for &v in &psd[lo..=hi] {
-        if v.is_finite() && v > max_p {
-            max_p = v;
-        }
-    }
-    max_p
-}
-
-fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
-    if !f0.is_finite()
-        || f0 < 23.0
-        || !df.is_finite()
-        || df <= 0.0
-        || !p2.is_finite()
-        || p2 <= 0.0
-        || psd.len() < 16
-    {
-        return false;
-    }
-    let in_mains_band = (46.0..=64.0).contains(&f0);
-    let mut odd_ok_count = 0u8;
-    let mut odd_power_sum = 0.0_f64;
-    let mut h3_ok = false;
-    let mut ih_vals = [0.0_f64; 3];
-    for (slot, m) in ih_vals.iter_mut().zip([3.5_f64, 4.5, 5.5]) {
-        let idx = (m * f0 / df).round();
-        if idx.is_finite() && idx >= 0.0 && (idx as usize) < psd.len() {
-            let v = psd[idx as usize];
-            if v.is_finite() && v > 0.0 {
-                *slot = v;
-            }
-        }
-    }
-    ih_vals.sort_unstable_by(f64::total_cmp);
-    let nf_ih = ih_vals[1].max(1e-18);
-
-    let mut h5_ok = false;
-    let mut strong_h1 = false;
-    for (h, min_rel, tol_cents) in [(1usize, 1e-4_f64, 25.0_f64), (3, 3e-5, 28.0), (5, 5e-6, 32.0)] {
-        if h == 1 && in_mains_band {
-            continue;
-        }
-        let exp = h as f64 * f0;
-        let est = exp / df;
-        if !est.is_finite() || est < 3.0 || est > (psd.len() - 3) as f64 {
-            continue;
-        }
-        let k_est = est.round() as usize;
-        if k_est < 3 || k_est + 2 >= psd.len() {
-            continue;
-        }
-        let lo = k_est.saturating_sub(2);
-        let hi = (k_est + 2).min(psd.len() - 3);
-        let mut kb = lo;
-        for k in (lo + 1)..=hi {
-            if psd[k] > psd[kb] {
-                kb = k;
-            }
-        }
-        if kb < 2 {
-            continue;
-        }
-        let p = psd[kb];
-        if !p.is_finite()
-            || p <= 0.0
-            || p <= psd[kb - 1]
-            || p < psd[kb + 1]
-            || p <= psd[kb - 2]
-            || p <= psd[kb + 2]
-        {
-            continue;
-        }
-        let left = (psd[kb - 1] / p).max(1e-12).ln();
-        let right = (psd[kb + 1] / p).max(1e-12).ln();
-        let denom = left + right;
-        let offset = if denom.abs() > 1e-12 {
-            0.5 * (left - right) / denom
-        } else {
-            0.0
-        };
-        let f_peak = (kb as f64 + offset) * df;
-        if !f_peak.is_finite() || f_peak <= 0.0 {
-            continue;
-        }
-        let cents = (f_peak / exp).log2().abs() * 1200.0;
-        if !cents.is_finite() || cents > tol_cents {
-            continue;
-        }
-        let mut vals = [0.0_f64; 4];
-        let mut m = 0usize;
-        for off in [-4isize, -3, 3, 4] {
-            let idx = kb as isize + off;
-            if idx >= 0 && (idx as usize) < psd.len() {
-                let v = psd[idx as usize];
-                if v.is_finite() && v >= 0.0 {
-                    vals[m] = v;
-                    m += 1;
-                }
-            }
-        }
-        let nf_loc = if m == 0 {
-            1e-18
-        } else {
-            vals[..m].sort_unstable_by(f64::total_cmp);
-            let med = if m % 2 == 1 {
-                vals[m / 2]
-            } else {
-                0.5 * (vals[m / 2 - 1] + vals[m / 2])
-            };
-            med.max(1e-18)
-        };
-        let verified = match h {
-            1 => p >= nf_loc * 6.0 && p >= p2 * min_rel,
-            3 | 5 => p >= nf_ih * 10.0 && p >= nf_loc * 2.0 && p >= p2 * min_rel,
-            _ => false,
-        };
-        if !verified {
-            continue;
-        }
-        odd_ok_count += 1;
-        odd_power_sum += p;
-        if h == 3 {
-            h3_ok = true;
-        } else if h == 5 {
-            h5_ok = true;
-        } else if h == 1 && p >= nf_loc * 10.0 && p >= p2 * 0.004 {
-            strong_h1 = true;
-        }
-    }
-    if in_mains_band {
-        h3_ok && h5_ok && odd_power_sum > 0.25 * p2
-    } else {
-        strong_h1 || odd_ok_count >= 2
-    }
-}
-
 // Hann main-lobe maxima, interpolated on the log spectrum. Measure growth
 // separately from level so that a newly plucked string can beat louder sustain.
 impl Tracker {
@@ -1021,6 +908,7 @@ impl Tracker {
         previous_hz: f64,
         attack_gate: Option<f32>,
     ) -> Option<Note> {
+        let previous_slot = self.locked_pair().map(|(s, _)| s);
         let mut peaks = [Peak::default(); 32];
         let mut n = 0;
         let mut total = 0.0;
@@ -1090,13 +978,27 @@ impl Tracker {
                 if distance > 260.0 {
                     continue;
                 }
+                // Midpoint string-switch hysteresis: during a continuous pitch glide,
+                // keep the locked string across the equidistant midpoint unless a fresh pluck arrives.
+                if let Some(prev_idx) = previous_slot {
+                    if prev_idx != index
+                        && previous_hz > 0.0
+                        && (f - previous_hz).abs() < 0.035 * previous_hz
+                    {
+                        let d_prev = (f / targets[prev_idx]).log2().abs() * 1200.0;
+                        if d_prev <= MIDPOINT_HYSTERESIS_EXIT_CENTS
+                            && d_prev <= distance + MIDPOINT_HYSTERESIS_MARGIN_CENTS
+                        {
+                            index = prev_idx;
+                            distance = d_prev;
+                        }
+                    }
+                }
                 let mut note = Note {
                     index,
                     ..Note::default()
                 };
-                let mut weight = 0.0;
-                let mut harm_hz = [0.0_f64; 6];
-                let mut harm_w = [0.0_f64; 6];
+                let mut consensus = HarmonicConsensus::new();
                 let mut odd_score = 0.0;
                 let mut non_mult3 = false;
                 for q in peaks {
@@ -1107,12 +1009,7 @@ impl Tracker {
                     // Division by h reduces peak-location error, but upper
                     // partials stretch on stiff strings. Prefer the second.
                     let w = q.amp * h.min(4.0 / h);
-                    let f_est = q.hz / h;
-                    let hi = h as usize - 1;
-                    harm_hz[hi] += w * f_est;
-                    harm_w[hi] += w;
-                    note.hz += w * f_est;
-                    weight += w;
+                    consensus.push(h as usize, q.hz / h, w);
                     note.amplitude = note.amplitude.max(q.amp);
                     let score = (q.amp + 8.0 * q.rise) / h.sqrt();
                     note.score += score;
@@ -1138,28 +1035,7 @@ impl Tracker {
                         }
                     }
                 }
-                // Reject body-resonance-coupled H1 outliers (e.g. wolf-tone fundamental pulled
-                // sharp/flat relative to concordant H2 + H3/H4). Leaves note.score untouched.
-                if harm_w[0] > 0.0 && harm_w[1] > 0.0 && weight > harm_w[0] {
-                    let f1 = harm_hz[0] / harm_w[0];
-                    let f2 = harm_hz[1] / harm_w[1];
-                    let d12 = (f1 / f2).log2().abs() * 1200.0;
-                    if d12 > 6.0 {
-                        let upper_agrees_with_f2 = (2..=3).any(|hi| {
-                            if harm_w[hi] <= 0.0 {
-                                return false;
-                            }
-                            let fu = harm_hz[hi] / harm_w[hi];
-                            (fu / f2).log2().abs() * 1200.0 <= 4.5
-                                && (f1 / fu).log2().abs() * 1200.0 > 6.0
-                        });
-                        if upper_agrees_with_f2 {
-                            note.hz -= harm_hz[0];
-                            weight -= harm_w[0];
-                        }
-                    }
-                }
-                note.hz /= weight;
+                note.hz = consensus.resolve();
                 // When another open string is an octave above, only odd
                 // partials distinguish the sustained low note from a new pluck.
                 if (note.hz - previous_hz).abs() < 0.035 * previous_hz {
@@ -2191,5 +2067,43 @@ mod tests {
             (-17.5..=-13.5).contains(&c),
             "expected H1 kept for 5A consensus near -15.5c, got {c:+.2}c"
         );
+    }
+
+    #[test]
+    fn midpoint_hysteresis_prevents_d3_g3_ping_pong_on_continuous_glide() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let mut tracker = Tracker::new(0.0012);
+        // Lock on D3 (146.8 Hz) first, then glide smoothly up through the equidistant
+        // midpoint between D3 (+250c) and G3 (-250c) near 169.8 Hz.
+        let mut hz = 146.8_f64;
+        for _ in 0..8 {
+            let psd = hann_spectrum(&[(hz, 0.0), (2.0 * hz, -6.0), (3.0 * hz, -12.0)], 1e-6);
+            let mut h = hop(&psd);
+            h.targets_hz = targets;
+            let _ = tracker.process(h, |_| false);
+        }
+        assert_eq!(tracker.locked_pair().map(|(s, _)| s), Some(2));
+        while hz < 170.5 {
+            hz *= 1.02;
+            let psd = hann_spectrum(&[(hz, 0.0), (2.0 * hz, -6.0), (3.0 * hz, -12.0)], 1e-6);
+            let mut h = hop(&psd);
+            h.targets_hz = targets;
+            let d = tracker.process(h, |_| false);
+            if let Decision::Locked { index, .. } = d {
+                assert_eq!(index, 2, "midpoint glide at {hz:.1} Hz ping-ponged to slot {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_detune_attack_blip_requires_three_confirming_hops() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let mut tracker = Tracker::new(0.0012);
+        // Single 1-hop S4 +204c attack transient (165.2 Hz) must return Identifying, not Locked S4.
+        let blip_psd = hann_spectrum(&[(165.2, 0.0), (330.4, -18.0)], 1e-6);
+        let mut h = hop(&blip_psd);
+        h.targets_hz = targets;
+        assert_eq!(tracker.process(h, |_| false), Decision::Identifying);
+        assert_eq!(tracker.process(hop(&blip_psd), |_| false), Decision::Identifying);
     }
 }
