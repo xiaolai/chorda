@@ -30,244 +30,206 @@ pub fn psd_peak_near(psd: &[f64], df: f64, f0: f64) -> f64 {
     max_p
 }
 
-/// Checks raw PSD odd harmonics (`H1`, `H3`, `H5`) against both the local valley
-/// median (`nf_loc`, `±3..4` bins) and the skirt-free inter-harmonic floor
-/// (`nf_ih = median(3.5·f0, 4.5·f0, 5.5·f0)`), guarding against `46..=64 Hz`
-/// mains hum and `3:2` perfect-fifth false positives.
-pub fn has_psd_sub_octave_support(psd: &[f64], df: f64, f0: f64, p2: f64) -> bool {
-    if !f0.is_finite()
-        || f0 < 23.0
-        || !df.is_finite()
-        || df <= 0.0
-        || !p2.is_finite()
-        || p2 <= 0.0
-        || psd.len() < 16
-    {
-        return false;
-    }
-    let in_mains_band = (46.0..=64.0).contains(&f0);
-    let mut odd_ok_count = 0u8;
-    let mut odd_power_sum = 0.0_f64;
-    let mut h3_ok = false;
-    let mut ih_vals = [0.0_f64; 3];
-    for (slot, m) in ih_vals.iter_mut().zip([3.5_f64, 4.5, 5.5]) {
-        let idx = (m * f0 / df).round();
-        if idx.is_finite() && idx >= 0.0 && (idx as usize) < psd.len() {
-            let v = psd[idx as usize];
-            if v.is_finite() && v > 0.0 {
-                *slot = v;
-            }
-        }
-    }
-    ih_vals.sort_unstable_by(f64::total_cmp);
-    let nf_ih = ih_vals[1].max(1e-18);
+/// A log-parabolic-interpolated spectral peak with positive-growth rise estimate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpectralPeak {
+    pub hz: f64,
+    pub amp: f64,
+    pub rise: f64,
+}
 
-    let mut h5_ok = false;
-    let mut strong_h1 = false;
-    for (h, min_rel, tol_cents) in [(1usize, 1e-4_f64, 25.0_f64), (3, 3e-5, 28.0), (5, 5e-6, 32.0)] {
-        if h == 1 && in_mains_band {
+/// Result of scoring a candidate fundamental against observed spectral peaks
+/// via the unified Harmonic-Comb / Explained-Energy + Harmonic-GCD model.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CombScore {
+    pub hz: f64,
+    pub score: f64,
+    /// Sub-/inter-harmonic fit multiplier in `(0.0, 1.0]` for fresh acquisition.
+    /// Kept separate from `score` so an already-locked sustaining string is never
+    /// crushed by a softer lower residual ringing underneath it.
+    pub harmonic_fit: f64,
+    pub amplitude: f64,
+    pub count: u8,
+    pub odd_score: f64,
+    pub gcd: u8,
+    pub has_h1: bool,
+    pub has_h2: bool,
+}
+
+#[inline]
+fn gcd_u8(mut a: u8, mut b: u8) -> u8 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Scores candidate fundamental `f0` uniformly across harmonics `h = 1..=6`:
+/// - One strongest peak per harmonic slot (prevents split-lobe double counting)
+/// - `HarmonicConsensus` across `h = 1..=6` (excludes body-coupled `H1` outliers)
+/// - Explained-energy completeness weighting (penalizes unexplained loud peaks)
+/// - Salience-matched sub-/inter-harmonic penalty in `(0.25*f0, 2.8*f0)`
+/// - Exact harmonic-slot GCD across audible partials (`>= 4%` of max matched amp)
+///   so higher-target fundamentals automatically dominate spurious sub-harmonics.
+pub fn score_harmonic_comb(
+    peaks: &[SpectralPeak],
+    f0: f64,
+    total_salience: f64,
+    rise_weight: f64,
+) -> CombScore {
+    if !f0.is_finite() || f0 <= 0.0 || peaks.is_empty() {
+        return CombScore::default();
+    }
+    let mut slots: [Option<SpectralPeak>; 6] = [None; 6];
+    for &q in peaks {
+        if !q.hz.is_finite() || q.hz <= 0.0 || !q.amp.is_finite() || q.amp <= 0.0 {
             continue;
         }
-        let exp = h as f64 * f0;
-        let est = exp / df;
-        if !est.is_finite() || est < 3.0 || est > (psd.len() - 3) as f64 {
+        let h_f = (q.hz / f0).round();
+        if !(1.0..=6.0).contains(&h_f) {
             continue;
         }
-        let k_est = est.round() as usize;
-        if k_est < 3 || k_est + 2 >= psd.len() {
+        let h = h_f as usize;
+        let tol = if h <= 4 { 0.012 } else { 0.015 };
+        if (q.hz / h_f - f0).abs() > tol * f0 {
             continue;
         }
-        let lo = k_est.saturating_sub(2);
-        let hi = (k_est + 2).min(psd.len() - 3);
-        let mut kb = lo;
-        for k in (lo + 1)..=hi {
-            if psd[k] > psd[kb] {
-                kb = k;
-            }
-        }
-        if kb < 2 {
-            continue;
-        }
-        let p = psd[kb];
-        if !p.is_finite()
-            || p <= 0.0
-            || p <= psd[kb - 1]
-            || p < psd[kb + 1]
-            || p <= psd[kb - 2]
-            || p <= psd[kb + 2]
-        {
-            continue;
-        }
-        let left = (psd[kb - 1] / p).max(1e-12).ln();
-        let right = (psd[kb + 1] / p).max(1e-12).ln();
-        let denom = left + right;
-        let offset = if denom.abs() > 1e-12 {
-            0.5 * (left - right) / denom
-        } else {
-            0.0
-        };
-        let f_peak = (kb as f64 + offset) * df;
-        if !f_peak.is_finite() || f_peak <= 0.0 {
-            continue;
-        }
-        let cents = (f_peak / exp).log2().abs() * 1200.0;
-        if !cents.is_finite() || cents > tol_cents {
-            continue;
-        }
-        let mut vals = [0.0_f64; 4];
-        let mut m = 0usize;
-        for off in [-4isize, -3, 3, 4] {
-            let idx = kb as isize + off;
-            if idx >= 0 && (idx as usize) < psd.len() {
-                let v = psd[idx as usize];
-                if v.is_finite() && v >= 0.0 {
-                    vals[m] = v;
-                    m += 1;
-                }
-            }
-        }
-        let nf_loc = if m == 0 {
-            1e-18
-        } else {
-            vals[..m].sort_unstable_by(f64::total_cmp);
-            let med = if m % 2 == 1 {
-                vals[m / 2]
-            } else {
-                0.5 * (vals[m / 2 - 1] + vals[m / 2])
-            };
-            med.max(1e-18)
-        };
-        let verified = match h {
-            1 => p >= nf_loc * 6.0 && p >= p2 * min_rel,
-            3 | 5 => p >= nf_ih * 10.0 && p >= nf_loc * 2.0 && p >= p2 * min_rel,
-            _ => false,
-        };
-        if !verified {
-            continue;
-        }
-        odd_ok_count += 1;
-        odd_power_sum += p;
-        if h == 3 {
-            h3_ok = true;
-        } else if h == 5 {
-            h5_ok = true;
-        } else if h == 1 && p >= nf_loc * 10.0 && p >= p2 * 0.004 {
-            strong_h1 = true;
+        let slot = &mut slots[h - 1];
+        if slot.is_none_or(|prev| q.amp > prev.amp) {
+            *slot = Some(q);
         }
     }
-    if in_mains_band {
-        h3_ok && h5_ok && odd_power_sum > 0.25 * p2
-    } else {
-        strong_h1 || odd_ok_count >= 2
+
+    let mut consensus = HarmonicConsensus::new();
+    let mut weighted_salience = 0.0_f64;
+    let mut raw_salience = 0.0_f64;
+    let mut odd_score = 0.0_f64;
+    let mut max_matched_amp = 0.0_f64;
+    let mut count = 0_u8;
+
+    for (idx, maybe_q) in slots.iter().enumerate() {
+        let Some(q) = *maybe_q else {
+            continue;
+        };
+        let h = (idx + 1) as f64;
+        count = count.saturating_add(1);
+        max_matched_amp = max_matched_amp.max(q.amp);
+        let w_q = q.amp + rise_weight * q.rise.max(0.0);
+        let psi = 1.0 / h.sqrt();
+        raw_salience += w_q;
+        weighted_salience += w_q * psi;
+        if (idx + 1) % 2 == 1 {
+            odd_score += w_q * psi;
+        }
+        if idx < 4 {
+            let w_hz = q.amp * h.min(4.0 / h);
+            consensus.push(idx + 1, q.hz / h, w_hz);
+        }
+    }
+
+    if count == 0 {
+        return CombScore::default();
+    }
+
+    // Adaptive significance floor: ignore flat crowded noise beds (e.g. -30 dB uniform
+    // interference) while still preserving ultra-weak (-35..-40 dB) wound-string H1/H3
+    // partials that stand cleanly above a quiet room floor.
+    let mut sig_floor = max_matched_amp * 0.008;
+    if peaks.len() >= 12 {
+        let mut amps = [0.0_f64; 32];
+        let m = peaks.len().min(32);
+        for (dst, q) in amps.iter_mut().zip(peaks.iter().take(m)) {
+            *dst = q.amp;
+        }
+        amps[..m].sort_unstable_by(f64::total_cmp);
+        let q25 = amps[m / 4];
+        sig_floor = sig_floor.max(q25 * 2.5);
+    }
+    let mut gcd = 0_u8;
+    for (idx, maybe_q) in slots.iter().enumerate() {
+        if let Some(q) = *maybe_q {
+            if q.amp >= sig_floor {
+                let h = (idx + 1) as u8;
+                gcd = if gcd == 0 { h } else { gcd_u8(gcd, h) };
+            }
+        }
+    }
+    let has_h1 = slots[0].is_some_and(|q| q.amp >= sig_floor);
+    let has_h2 = slots[1].is_some_and(|q| q.amp >= sig_floor);
+
+    // A single vibrating string cannot emit non-integer sub-/inter-harmonics below 3*f0.
+    // Using the same salience scale (amp + rise_weight*rise) keeps the penalty invariant
+    // across attack and sustain frames.
+    let mut unexplained_sub_salience = 0.0_f64;
+    for &q in peaks {
+        if !q.hz.is_finite() || q.hz <= 0.0 || !q.amp.is_finite() || q.amp < sig_floor {
+            continue;
+        }
+        let r = q.hz / f0;
+        if r > 0.25 && r < 2.8 {
+            let near_int = (r - r.round()).abs() <= 0.025 * r.round().max(1.0);
+            if !near_int {
+                unexplained_sub_salience += q.amp + rise_weight * q.rise.max(0.0);
+            }
+        }
+    }
+    let completeness = 0.5 + 0.5 * (raw_salience / total_salience.max(1e-12)).min(1.0);
+    let harmonic_fit = 1.0 / (1.0 + 28.0 * (unexplained_sub_salience / raw_salience.max(1e-12)));
+    CombScore {
+        hz: consensus.resolve(),
+        score: weighted_salience * completeness,
+        harmonic_fit,
+        amplitude: max_matched_amp,
+        count,
+        odd_score,
+        gcd,
+        has_h1,
+        has_h2,
     }
 }
 
-/// Checks raw PSD non-multiple-of-3 partials (`H1`, `H2`, `H4`, `H5`) below a
-/// candidate `p3 = 3 * f0` peak so a strong `6E` 3rd harmonic (`232–247 Hz`) cannot
-/// impersonate `2B`, while a genuine `2B` pluck (`H1+H2+H3` only) stays unpenalized.
-pub fn has_psd_sub_twelfth_support(psd: &[f64], df: f64, f0: f64, p3: f64) -> bool {
-    if !f0.is_finite()
-        || f0 < 40.0
-        || !df.is_finite()
-        || df <= 0.0
-        || !p3.is_finite()
-        || p3 <= 0.0
-        || psd.len() < 16
-    {
+/// Detects pure-sine 50/60 Hz mains hum while preserving Baritone `B1` (`61.7 Hz`),
+/// which carries substantial 2nd/3rd harmonics (`(p2 + p3) / p1 >= 0.04`).
+pub fn is_mains_hum(psd: &[f64], df: f64, hz: f64) -> bool {
+    if !hz.is_finite() || !((48.2..=51.8).contains(&hz) || (58.2..=61.8).contains(&hz)) {
         return false;
     }
-    let in_mains_band = (46.0..=64.0).contains(&f0);
-    let mut ih_vals = [0.0_f64; 3];
-    for (slot, m) in ih_vals.iter_mut().zip([2.5_f64, 3.5, 4.5]) {
-        let idx = (m * f0 / df).round();
-        if idx.is_finite() && idx >= 0.0 && (idx as usize) < psd.len() {
-            let v = psd[idx as usize];
-            if v.is_finite() && v > 0.0 {
-                *slot = v;
-            }
-        }
+    let (_, _, p1) = psd_peak_near_bin(psd, df, hz, 2);
+    if p1 <= 0.0 {
+        return false;
     }
-    ih_vals.sort_unstable_by(f64::total_cmp);
-    let nf_ih = ih_vals[1].max(1e-18);
+    let p2 = psd_peak_near(psd, df, hz * 2.0);
+    let p3 = psd_peak_near(psd, df, hz * 3.0);
+    if (p2 + p3) / p1 >= 0.04 {
+        return false;
+    }
+    let (_, f15, p15) = psd_peak_near_bin(psd, df, hz * 1.5, 2);
+    let has_15_partial = p15 > 0.04 * p1
+        && f15 > 0.0
+        && (1200.0 * (f15 / (hz * 1.5)).log2()).abs() <= 35.0;
+    !has_15_partial
+}
 
-    let mut ok_count = 0u8;
-    let mut power_sum = 0.0_f64;
-    for (h, min_rel, tol_cents) in [
-        (1usize, 1e-3_f64, 28.0_f64),
-        (2, 1e-3, 28.0),
-        (4, 5e-4, 32.0),
-        (5, 5e-4, 32.0),
-    ] {
-        if h == 1 && in_mains_band {
+/// Returns `true` when the built-in in-tune chime bands (`1046.5 Hz`, `2093 Hz`)
+/// carry at least 45% of total spectral power (bins `3..psd.len()`).
+pub fn is_chime_dominated(psd: &[f64], df: f64) -> bool {
+    if !df.is_finite() || df <= 0.0 || psd.len() <= 3 {
+        return false;
+    }
+    let mut chime_power = 0.0_f64;
+    let mut total_power = 0.0_f64;
+    for (k, &p) in psd.iter().enumerate().skip(3) {
+        if !p.is_finite() || p <= 0.0 {
             continue;
         }
-        let exp = h as f64 * f0;
-        let est = exp / df;
-        if !est.is_finite() || est < 3.0 || est > (psd.len() - 3) as f64 {
-            continue;
-        }
-        let k_est = est.round() as usize;
-        if k_est < 3 || k_est + 2 >= psd.len() {
-            continue;
-        }
-        let lo = k_est.saturating_sub(2);
-        let hi = (k_est + 2).min(psd.len() - 3);
-        let mut kb = lo;
-        for k in (lo + 1)..=hi {
-            if psd[k] > psd[kb] {
-                kb = k;
-            }
-        }
-        if kb < 2 {
-            continue;
-        }
-        let p = psd[kb];
-        if !p.is_finite()
-            || p <= 0.0
-            || p <= psd[kb - 1]
-            || p < psd[kb + 1]
-            || p <= psd[kb - 2]
-            || p <= psd[kb + 2]
-        {
-            continue;
-        }
-        let f_peak = interpolate_peak_hz(psd, df, kb, p);
-        if !f_peak.is_finite() || f_peak <= 0.0 {
-            continue;
-        }
-        let cents = (f_peak / exp).log2().abs() * 1200.0;
-        if !cents.is_finite() || cents > tol_cents {
-            continue;
-        }
-        let mut vals = [0.0_f64; 4];
-        let mut m = 0usize;
-        for off in [-4isize, -3, 3, 4] {
-            let idx = kb as isize + off;
-            if idx >= 0 && (idx as usize) < psd.len() {
-                let v = psd[idx as usize];
-                if v.is_finite() && v >= 0.0 {
-                    vals[m] = v;
-                    m += 1;
-                }
-            }
-        }
-        let nf_loc = if m == 0 {
-            1e-18
-        } else {
-            vals[..m].sort_unstable_by(f64::total_cmp);
-            let med = if m % 2 == 1 {
-                vals[m / 2]
-            } else {
-                0.5 * (vals[m / 2 - 1] + vals[m / 2])
-            };
-            med.max(1e-18)
-        };
-        if p >= nf_loc * 3.0 && (h == 1 || p >= nf_ih * 8.0) && p >= p3 * min_rel {
-            ok_count += 1;
-            power_sum += p;
+        total_power += p;
+        if crate::is_chime_freq(k as f64 * df) {
+            chime_power += p;
         }
     }
-    ok_count >= 2 && power_sum >= 0.08 * p3
+    total_power > 0.0 && chime_power / total_power >= 0.45
 }
 
 /// Zero-allocation weighted fundamental estimator that excludes a
@@ -651,7 +613,7 @@ mod tests {
 
     #[test]
     fn stiffness_estimator_recovers_b_and_destretches_partials() {
-        let df = 48_000.0 / 8192.0;
+        let df: f64 = 48_000.0 / 8192.0;
         let f0 = 82.406_889;
         let b_true = 0.0003_f64;
         let mut psd = [1e-8_f64; 513];
@@ -685,41 +647,39 @@ mod tests {
     }
 
     #[test]
-    fn sub_octave_support_rejects_bare_3_to_2_fifth() {
-        let df = 48_000.0 / 8192.0;
-        let mut psd = [0.0; 513];
-        psd[38] = 1.0; // 222.656 Hz
-        psd[57] = 1.0; // 333.984 Hz
-        assert!(!has_psd_sub_octave_support(&psd, df, 111.328, 1.0));
+    fn comb_scorer_prefers_true_fundamental_via_completeness_and_gcd() {
+        let e6 = [
+            SpectralPeak { hz: 82.4, amp: 0.08, rise: 0.0 },
+            SpectralPeak { hz: 164.8, amp: 0.45, rise: 0.0 },
+            SpectralPeak { hz: 247.2, amp: 0.8, rise: 0.0 },
+            SpectralPeak { hz: 329.6, amp: 0.3, rise: 0.0 },
+            SpectralPeak { hz: 412.0, amp: 1.0, rise: 0.5 },
+        ];
+        let total = e6.iter().map(|q| q.amp + 3.0 * q.rise).sum::<f64>();
+        let c_true = score_harmonic_comb(&e6, 82.4, total, 3.0);
+        let c_h5_half = score_harmonic_comb(&e6, 206.0, total, 3.0);
+        let c_h3 = score_harmonic_comb(&e6, 247.2, total, 3.0);
+        assert_eq!(c_true.gcd, 1);
+        assert!(c_true.has_h1);
+        assert_eq!(c_h5_half.gcd, 2);
+        assert!(c_true.score * c_true.harmonic_fit > c_h5_half.score * c_h5_half.harmonic_fit * 2.0);
+        assert!(c_true.score * c_true.harmonic_fit > c_h3.score * c_h3.harmonic_fit * 1.5);
     }
 
     #[test]
-    fn sub_twelfth_support_accepts_6e_and_rejects_pure_2b() {
-        let df = 48_000.0 / 8192.0;
-        let add_peak = |psd: &mut [f64; 513], hz: f64, amp: f64| {
-            let exact = hz / df;
-            let k = exact.round() as usize;
-            let p = amp * amp;
-            for off in -2isize..=2 {
-                let idx = (k as isize + off).clamp(0, 512) as usize;
-                let dist = idx as f64 - exact;
-                psd[idx] += p * (-2.2 * dist * dist).exp();
-            }
-        };
-        // Low 6E with weak H1 and strong H2/H3/H4/H5.
-        let mut e6 = [1e-10; 513];
-        add_peak(&mut e6, 82.4, 0.15);
-        add_peak(&mut e6, 164.8, 0.6);
-        add_peak(&mut e6, 247.2, 1.0);
-        add_peak(&mut e6, 329.6, 0.4);
-        add_peak(&mut e6, 412.0, 0.9);
-        assert!(has_psd_sub_twelfth_support(&e6, df, 82.4, 1.0));
+    fn mains_hum_and_chime_detection_work_cleanly() {
+        let df: f64 = 48_000.0 / 8192.0;
+        let mut hum = [0.0; 513];
+        hum[(50.0 / df).round() as usize] = 1.0;
+        assert!(is_mains_hum(&hum, df, 50.0));
+        hum[(100.0 / df).round() as usize] = 0.2;
+        assert!(!is_mains_hum(&hum, df, 50.0));
 
-        // Pure 2B pluck (only H1=246.9, H2=493.9, H3=740.8).
-        let mut b2 = [1e-10; 513];
-        add_peak(&mut b2, 246.94, 1.0);
-        add_peak(&mut b2, 493.88, 0.5);
-        add_peak(&mut b2, 740.82, 0.25);
-        assert!(!has_psd_sub_twelfth_support(&b2, df, 82.31, 1.0));
+        let mut chime = [0.0; 513];
+        chime[(1046.5 / df).round() as usize] = 0.8;
+        chime[(2093.0 / df).round() as usize] = 0.2;
+        assert!(is_chime_dominated(&chime, df));
+        chime[(82.4 / df).round() as usize] = 3.0;
+        assert!(!is_chime_dominated(&chime, df));
     }
 }

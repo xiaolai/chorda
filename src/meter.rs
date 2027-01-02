@@ -30,6 +30,7 @@ pub struct MeterConfig {
     pub decay_unfreeze_rms_ratio: f64,
     pub decay_unfreeze_cents: f64,
     pub decay_unfreeze_gate_mult: f64,
+    pub transient_id_hold_hops: u8,
 }
 
 impl Default for MeterConfig {
@@ -55,6 +56,7 @@ impl Default for MeterConfig {
             decay_unfreeze_rms_ratio: 0.45,
             decay_unfreeze_cents: 5.5,
             decay_unfreeze_gate_mult: 1.5,
+            transient_id_hold_hops: 4,
         }
     }
 }
@@ -123,6 +125,9 @@ pub struct DisplayMeter {
     tuned_mask: u16,
     active_string: Option<usize>,
     chromatic_note_midi: Option<i32>,
+    transient_id_hops: u8,
+    last_reading: Option<MeterReading>,
+    has_active_lock: bool,
 }
 
 impl Default for DisplayMeter {
@@ -160,7 +165,49 @@ impl DisplayMeter {
             tuned_mask: 0,
             active_string: None,
             chromatic_note_midi: None,
+            transient_id_hops: 0,
+            last_reading: None,
+            has_active_lock: false,
         }
+    }
+
+    pub fn has_active_lock(&self) -> bool {
+        self.has_active_lock
+    }
+
+    /// Holds an already-confirmed green reading steady through self-chime playback;
+    /// otherwise clears the active lock so the host emits `Muted`.
+    pub fn on_chime_dominated(&mut self) -> Option<MeterReading> {
+        if self.has_active_lock {
+            if let Some(held) = self.last_reading.filter(|r| r.in_tune_confirmed) {
+                return Some(MeterReading {
+                    chime_triggered: false,
+                    tuned_mask: self.tuned_mask,
+                    ..held
+                });
+            }
+        }
+        self.clear_lock();
+        None
+    }
+
+    /// Rides through brief pick-attack `Identifying` transients (`<= transient_id_hold_hops`)
+    /// without wiping ballistics or dropping `has_active_lock` gate hysteresis.
+    pub fn on_identifying(&mut self) -> Option<MeterReading> {
+        if self.has_active_lock && self.transient_id_hops < self.cfg.transient_id_hold_hops {
+            if let Some(mut held) = self.last_reading {
+                self.transient_id_hops = self.transient_id_hops.saturating_add(1);
+                let keep_green = self.decay_frozen && self.frozen_in_tune_confirmed;
+                held.chime_triggered = false;
+                held.settled = self.decay_frozen;
+                held.in_tune_confirmed = keep_green;
+                held.in_tune_progress = if keep_green { 1.0 } else { 0.0 };
+                held.tuned_mask = self.tuned_mask;
+                return Some(held);
+            }
+        }
+        self.clear_lock();
+        None
     }
 
     /// Advances the chime cooldown timer by one hop. Call once per hop even when unlocked.
@@ -212,6 +259,9 @@ impl DisplayMeter {
         self.out_of_tune_accum_us = 0;
         self.active_string = None;
         self.chromatic_note_midi = None;
+        self.transient_id_hops = 0;
+        self.last_reading = None;
+        self.has_active_lock = false;
         self.reset_ballistics(0.0);
     }
 
@@ -313,7 +363,7 @@ impl DisplayMeter {
         self.lock_hold_us = self.lock_hold_us.saturating_add(self.cfg.hop_dt_us);
 
         if self.decay_frozen {
-            return MeterReading {
+            let reading = MeterReading {
                 display_cents: self.frozen_display_cents,
                 settled: true,
                 in_tune_confirmed: self.frozen_in_tune_confirmed,
@@ -326,6 +376,10 @@ impl DisplayMeter {
                 chime_triggered: false,
                 tuned_mask: self.tuned_mask,
             };
+            self.transient_id_hops = 0;
+            self.has_active_lock = true;
+            self.last_reading = Some(reading);
+            return reading;
         }
 
         // Track instantaneous departure away from 0c so upstream tracker smoothing
@@ -468,7 +522,7 @@ impl DisplayMeter {
             self.frozen_in_tune_confirmed = true;
         }
 
-        MeterReading {
+        let reading = MeterReading {
             display_cents,
             settled,
             in_tune_confirmed: confirmed,
@@ -476,7 +530,11 @@ impl DisplayMeter {
             decay_frozen: self.decay_frozen,
             chime_triggered,
             tuned_mask: self.tuned_mask,
-        }
+        };
+        self.transient_id_hops = 0;
+        self.has_active_lock = true;
+        self.last_reading = Some(reading);
+        reading
     }
 
     fn push_and_check_settled(&mut self, cents: f64, tol_cents: f64, dt_sec: f64) -> bool {

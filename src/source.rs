@@ -1,5 +1,5 @@
 //! Source ownership when a new pluck starts over ringing strings.
-use super::{Note, PluckId, Peak};
+use super::{harmonics::SpectralPeak as Peak, Note, PluckId};
 
 #[derive(Default)]
 struct Attack {
