@@ -113,6 +113,9 @@ pub struct DisplayMeter {
     in_tune_confirmed_hold: bool,
     last_step_abs: f64,
     last_recent_drift_cps: f64,
+    prev_instant_cents: f64,
+    prev_instant_valid: bool,
+    away_streak: u8,
     in_tune_accum_us: u64,
     out_of_tune_accum_us: u64,
     chime_cooldown_rem_us: u64,
@@ -147,6 +150,9 @@ impl DisplayMeter {
             in_tune_confirmed_hold: false,
             last_step_abs: 0.0,
             last_recent_drift_cps: 0.0,
+            prev_instant_cents: 0.0,
+            prev_instant_valid: false,
+            away_streak: 0,
             in_tune_accum_us: 0,
             out_of_tune_accum_us: 0,
             chime_cooldown_rem_us: 0,
@@ -193,6 +199,9 @@ impl DisplayMeter {
         self.in_tune_confirmed_hold = false;
         self.last_step_abs = 0.0;
         self.last_recent_drift_cps = 0.0;
+        self.prev_instant_cents = 0.0;
+        self.prev_instant_valid = false;
+        self.away_streak = 0;
     }
 
     /// Clears active lock ballistics while preserving `tuned_mask` and `chime_cooldown_rem_us`.
@@ -313,9 +322,29 @@ impl DisplayMeter {
             };
         }
 
-        let settled = self.push_and_check_settled(input.instant_cents, tol, dt_sec);
-        let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
+        // Track instantaneous departure away from 0c so upstream tracker smoothing
+        // can never mask a fast peg turn while alternating beating stays unaffected.
         let instant_abs = input.instant_cents.abs();
+        let instant_step_away = if self.prev_instant_valid {
+            let moved_away = input.instant_cents.signum() == self.prev_instant_cents.signum()
+                || self.prev_instant_cents.abs() < 0.1;
+            if moved_away && instant_abs > self.prev_instant_cents.abs() + 0.15 {
+                self.away_streak = self.away_streak.saturating_add(1);
+                instant_abs - self.prev_instant_cents.abs()
+            } else {
+                self.away_streak = 0;
+                0.0
+            }
+        } else {
+            self.away_streak = 0;
+            0.0
+        };
+        self.prev_instant_cents = input.instant_cents;
+        self.prev_instant_valid = true;
+        let instant_ramping_out = self.away_streak >= 2 || instant_step_away >= 0.8;
+
+        let settled = self.push_and_check_settled(input.raw_cents, tol, dt_sec);
+        let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
         let eff_abs = smooth_c.abs();
 
         let is_chromatic = input.chromatic_midi.is_some();
@@ -337,22 +366,23 @@ impl DisplayMeter {
         // Visual confirmation uses Schmitt-trigger hysteresis: narrow settled entry on
         // instantaneous cents, slightly wider hold that still rejects real peg ramps or jumps.
         let confirmed = if !self.in_tune_confirmed_hold {
-            settled && instant_abs <= tol && eff_abs <= tol
+            settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol
         } else {
             eff_abs <= tol + stay_margin
                 && instant_abs <= tol + stay_margin + 0.5
+                && !instant_ramping_out
                 && self.last_step_abs <= self.cfg.confirm_stay_max_step_cents
                 && self.last_recent_drift_cps <= self.cfg.stability_max_recent_slope_cps
         };
         self.in_tune_confirmed_hold = confirmed;
 
-        // Latch & chime accumulator strictly requires settled, in-tolerance instantaneous
-        // readings so moving peg turns can never false-latch or chime on lagged cents.
+        // Latch & chime accumulator strictly requires settled, non-ramping, in-tolerance
+        // instantaneous readings so moving peg turns can never false-latch or chime.
         let mut chime_triggered = false;
         if let Some(bit) = valid_string_bit {
             if !is_latched {
                 self.out_of_tune_accum_us = 0;
-                if settled && instant_abs <= tol && eff_abs <= tol + 0.4 {
+                if settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol + 0.4 {
                     self.in_tune_accum_us =
                         self.in_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
                     if self.in_tune_accum_us >= self.cfg.in_tune_confirm_us {
@@ -363,7 +393,7 @@ impl DisplayMeter {
                             self.chime_cooldown_rem_us = self.cfg.chime_cooldown_us;
                         }
                     }
-                } else if !confirmed || !settled || instant_abs > tol + 0.6 {
+                } else if !confirmed || !settled || instant_ramping_out || instant_abs > tol {
                     self.in_tune_accum_us = 0;
                 }
             } else {
@@ -380,9 +410,9 @@ impl DisplayMeter {
                     self.out_of_tune_accum_us = 0;
                 }
             }
-        } else if settled && instant_abs <= tol && eff_abs <= tol + 0.4 {
+        } else if settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol + 0.4 {
             self.in_tune_accum_us = self.in_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
-        } else if !confirmed || !settled || instant_abs > tol + 0.6 {
+        } else if !confirmed || !settled || instant_ramping_out || instant_abs > tol {
             self.in_tune_accum_us = 0;
         }
 
