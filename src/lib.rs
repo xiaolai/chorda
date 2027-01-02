@@ -1095,6 +1095,8 @@ impl Tracker {
                     ..Note::default()
                 };
                 let mut weight = 0.0;
+                let mut harm_hz = [0.0_f64; 6];
+                let mut harm_w = [0.0_f64; 6];
                 let mut odd_score = 0.0;
                 let mut non_mult3 = false;
                 for q in peaks {
@@ -1105,7 +1107,11 @@ impl Tracker {
                     // Division by h reduces peak-location error, but upper
                     // partials stretch on stiff strings. Prefer the second.
                     let w = q.amp * h.min(4.0 / h);
-                    note.hz += w * q.hz / h;
+                    let f_est = q.hz / h;
+                    let hi = h as usize - 1;
+                    harm_hz[hi] += w * f_est;
+                    harm_w[hi] += w;
+                    note.hz += w * f_est;
                     weight += w;
                     note.amplitude = note.amplitude.max(q.amp);
                     let score = (q.amp + 8.0 * q.rise) / h.sqrt();
@@ -1129,6 +1135,27 @@ impl Tracker {
                         let p2_ref = psd_peak_near(psd, df, 2.0 * f).max(p.amp * p.amp);
                         if !non_mult3 || !has_psd_sub_octave_support(psd, df, f, p2_ref) {
                             continue;
+                        }
+                    }
+                }
+                // Reject body-resonance-coupled H1 outliers (e.g. wolf-tone fundamental pulled
+                // sharp/flat relative to concordant H2 + H3/H4). Leaves note.score untouched.
+                if harm_w[0] > 0.0 && harm_w[1] > 0.0 && weight > harm_w[0] {
+                    let f1 = harm_hz[0] / harm_w[0];
+                    let f2 = harm_hz[1] / harm_w[1];
+                    let d12 = (f1 / f2).log2().abs() * 1200.0;
+                    if d12 > 6.0 {
+                        let upper_agrees_with_f2 = (2..=3).any(|hi| {
+                            if harm_w[hi] <= 0.0 {
+                                return false;
+                            }
+                            let fu = harm_hz[hi] / harm_w[hi];
+                            (fu / f2).log2().abs() * 1200.0 <= 4.5
+                                && (f1 / fu).log2().abs() * 1200.0 > 6.0
+                        });
+                        if upper_agrees_with_f2 {
+                            note.hz -= harm_hz[0];
+                            weight -= harm_w[0];
                         }
                     }
                 }
@@ -2076,5 +2103,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn body_coupled_flat_h1_on_d3_and_sharp_h1_on_g3_track_concordant_upper_harmonics() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let cents_scale = |c: f64| 2.0_f64.powf(c / 1200.0);
+
+        // Case 1: D3 with body-coupled flat H1 (-13.5c, 5x stronger than H2), H2 (+1.0c), H3 (+2.2c).
+        let d3 = 146.832_384_f64;
+        let d3_hs = [
+            (d3 * cents_scale(-13.5), 0.0),
+            (2.0 * d3 * cents_scale(1.0), 20.0 * 0.2_f64.log10()),
+            (3.0 * d3 * cents_scale(2.2), 20.0 * 0.1_f64.log10()),
+        ];
+        let d3_psd = hann_spectrum(&d3_hs, 1e-6);
+        let mut tracker = Tracker::new(0.0012);
+        let mut d3_locked = None;
+        for _ in 0..20 {
+            let mut h = hop(&d3_psd);
+            h.targets_hz = targets;
+            if let Decision::Locked { index, hz, .. } = tracker.process(h, |_| false) {
+                assert_eq!(index, 2, "expected D3 (2), got index {index}");
+                d3_locked = Some(hz);
+            }
+        }
+        let d3_hz = d3_locked.expect("D3 must lock");
+        let d3_c = 1200.0 * (d3_hz / d3).log2();
+        assert!(
+            d3_c.abs() <= 3.5,
+            "body-coupled flat H1 pulled D3 off true H2/H3 pitch: {d3_c:+.2}c ({d3_hz:.2} Hz)"
+        );
+
+        // Case 2: G3 with body-coupled sharp H1 (+10.2c), H2 (+1.8c), H3 (+3.0c), H4 (+2.5c).
+        let g3 = 195.997_718_f64;
+        let g3_hs = [
+            (g3 * cents_scale(10.2), 0.0),
+            (2.0 * g3 * cents_scale(1.8), 20.0 * 0.45_f64.log10()),
+            (3.0 * g3 * cents_scale(3.0), 20.0 * 0.35_f64.log10()),
+            (4.0 * g3 * cents_scale(2.5), 20.0 * 0.15_f64.log10()),
+        ];
+        let g3_psd = hann_spectrum(&g3_hs, 1e-6);
+        let mut tracker2 = Tracker::new(0.0012);
+        let mut g3_locked = None;
+        for _ in 0..20 {
+            let mut h = hop(&g3_psd);
+            h.targets_hz = targets;
+            if let Decision::Locked { index, hz, .. } = tracker2.process(h, |_| false) {
+                assert_eq!(index, 3, "expected G3 (3), got index {index}");
+                g3_locked = Some(hz);
+            }
+        }
+        let g3_hz = g3_locked.expect("G3 must lock");
+        let g3_c = 1200.0 * (g3_hz / g3).log2();
+        assert!(
+            g3_c.abs() <= 3.5,
+            "body-coupled sharp H1 pulled G3 off true H2/H3/H4 pitch: {g3_c:+.2}c ({g3_hz:.2} Hz)"
+        );
+    }
+
+    #[test]
+    fn unmatched_upper_harmonics_keep_h1_pitch() {
+        let targets = hop(&[0.0; BINS + 1]).targets_hz;
+        let cents_scale = |c: f64| 2.0_f64.powf(c / 1200.0);
+        // 5A-like spectrum: H1 and H3 agree near -14.5c while H2 is shifted -6.3c below them (-20.8c).
+        let a2 = 110.0;
+        let hs = [
+            (a2 * cents_scale(-14.4), 0.0),
+            (2.0 * a2 * cents_scale(-20.8), 20.0 * 0.2_f64.log10()),
+            (3.0 * a2 * cents_scale(-15.0), 20.0 * 0.34_f64.log10()),
+        ];
+        let psd = hann_spectrum(&hs, 1e-6);
+        let mut tracker = Tracker::new(0.0012);
+        let mut locked = None;
+        for _ in 0..20 {
+            let mut h = hop(&psd);
+            h.targets_hz = targets;
+            if let Decision::Locked { index, hz, .. } = tracker.process(h, |_| false) {
+                assert_eq!(index, 1, "expected A2 (1), got index {index}");
+                locked = Some(hz);
+            }
+        }
+        let hz = locked.expect("A2 must lock");
+        let c = 1200.0 * (hz / a2).log2();
+        // With H1 kept, weighted consensus sits near -15.5c (not pulled down near -19c).
+        assert!(
+            (-17.5..=-13.5).contains(&c),
+            "expected H1 kept for 5A consensus near -15.5c, got {c:+.2}c"
+        );
     }
 }
