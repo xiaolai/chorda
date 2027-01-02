@@ -2,6 +2,10 @@
 //! confirmation hysteresis, confirmed-only late-decay hold, and tuned latch
 //! state machine. Zero heap allocation on hot paths.
 
+mod envelope;
+
+use envelope::PitchEnvelope;
+
 /// Maximum number of strings tracked by the tuned completion bitmask.
 pub const MAX_METER_STRINGS: usize = 12;
 const STABILITY_RING_CAP: usize = 8;
@@ -82,6 +86,7 @@ pub struct MeterInput {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeterReading {
     pub display_cents: f64,
+    pub spread_cents: f64,
     pub settled: bool,
     pub in_tune_confirmed: bool,
     pub in_tune_progress: f32,
@@ -106,6 +111,10 @@ pub struct DisplayMeter {
     oe_x: f64,
     oe_dx: f64,
     oe_init: bool,
+    disp_oe_x: f64,
+    disp_oe_dx: f64,
+    disp_oe_init: bool,
+    envelope: PitchEnvelope,
     detent_weight: f64,
     lock_peak_rms: f64,
     lock_hold_us: u64,
@@ -146,6 +155,10 @@ impl DisplayMeter {
             oe_x: 0.0,
             oe_dx: 0.0,
             oe_init: false,
+            disp_oe_x: 0.0,
+            disp_oe_dx: 0.0,
+            disp_oe_init: false,
+            envelope: PitchEnvelope::new(),
             detent_weight: 0.0,
             lock_peak_rms: 0.0,
             lock_hold_us: 0,
@@ -202,6 +215,9 @@ impl DisplayMeter {
                 held.settled = self.decay_frozen;
                 held.in_tune_confirmed = keep_green;
                 held.in_tune_progress = if keep_green { 1.0 } else { 0.0 };
+                if keep_green {
+                    held.spread_cents = 0.0;
+                }
                 held.tuned_mask = self.tuned_mask;
                 return Some(held);
             }
@@ -238,6 +254,10 @@ impl DisplayMeter {
         self.oe_x = 0.0;
         self.oe_dx = 0.0;
         self.oe_init = false;
+        self.disp_oe_x = 0.0;
+        self.disp_oe_dx = 0.0;
+        self.disp_oe_init = false;
+        self.envelope.reset();
         self.detent_weight = 0.0;
         self.lock_peak_rms = peak_rms;
         self.decay_frozen = false;
@@ -354,6 +374,8 @@ impl DisplayMeter {
                 self.cents_ring_len = 0;
                 self.cents_ring_pos = 0;
                 self.oe_init = false;
+                self.disp_oe_init = false;
+                self.envelope.reset();
                 self.detent_weight = 0.0;
                 self.in_tune_confirmed_hold = false;
                 self.in_tune_accum_us = 0;
@@ -365,6 +387,7 @@ impl DisplayMeter {
         if self.decay_frozen {
             let reading = MeterReading {
                 display_cents: self.frozen_display_cents,
+                spread_cents: 0.0,
                 settled: true,
                 in_tune_confirmed: self.frozen_in_tune_confirmed,
                 in_tune_progress: if self.frozen_in_tune_confirmed {
@@ -408,6 +431,10 @@ impl DisplayMeter {
 
         let settled = self.push_and_check_settled(input.raw_cents, tol, dt_sec);
         let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
+        let env = self
+            .envelope
+            .push(input.raw_cents, input.rms, self.lock_peak_rms);
+        let _display_c = self.filter_display_one_euro(env.center_cents, dt_sec);
         let eff_abs = smooth_c.abs();
 
         let is_chromatic = input.chromatic_midi.is_some();
@@ -522,8 +549,14 @@ impl DisplayMeter {
             self.frozen_in_tune_confirmed = true;
         }
 
+        let spread_cents = if confirmed || self.decay_frozen {
+            0.0
+        } else {
+            env.spread_cents
+        };
         let reading = MeterReading {
             display_cents,
+            spread_cents,
             settled,
             in_tune_confirmed: confirmed,
             in_tune_progress,
@@ -600,13 +633,29 @@ impl DisplayMeter {
         self.oe_x
     }
 
+    fn filter_display_one_euro(&mut self, cents: f64, dt_sec: f64) -> f64 {
+        if !self.disp_oe_init {
+            self.disp_oe_x = cents;
+            self.disp_oe_dx = 0.0;
+            self.disp_oe_init = true;
+            return cents;
+        }
+        let raw_dx = (cents - self.disp_oe_x) / dt_sec;
+        let a_d = smoothing_alpha(self.cfg.one_euro_d_cutoff, dt_sec);
+        self.disp_oe_dx += a_d * (raw_dx - self.disp_oe_dx);
+        let cutoff = self.cfg.one_euro_min_cutoff + self.cfg.one_euro_beta * self.disp_oe_dx.abs();
+        let a_x = smoothing_alpha(cutoff, dt_sec);
+        self.disp_oe_x += a_x * (cents - self.disp_oe_x);
+        self.disp_oe_x
+    }
+
     fn step_detent(&mut self, engage: bool) -> f64 {
         if engage {
             self.detent_weight = (self.detent_weight + self.cfg.detent_step).min(1.0);
         } else {
             self.detent_weight = (self.detent_weight - self.cfg.detent_step).max(0.0);
         }
-        self.oe_x * (1.0 - self.detent_weight)
+        self.disp_oe_x * (1.0 - self.detent_weight)
     }
 }
 

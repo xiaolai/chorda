@@ -115,6 +115,7 @@ struct HopRecord {
     state: &'static str,
     string_num: Option<usize>,
     display_cents: f64,
+    spread_cents: f64,
     in_tune_confirmed: bool,
     decay_frozen: bool,
 }
@@ -216,6 +217,7 @@ fn replay_recording(path: &Path, tol: f64, gate: f32) -> Option<Vec<HopRecord>> 
                 state: "silent",
                 string_num: None,
                 display_cents: 0.0,
+                spread_cents: 0.0,
                 in_tune_confirmed: false,
                 decay_frozen: false,
             });
@@ -266,6 +268,7 @@ fn replay_recording(path: &Path, tol: f64, gate: f32) -> Option<Vec<HopRecord>> 
                     state: "locked",
                     string_num: Some(6 - index),
                     display_cents: m.display_cents,
+                    spread_cents: m.spread_cents,
                     in_tune_confirmed: m.in_tune_confirmed,
                     decay_frozen: m.decay_frozen,
                 });
@@ -277,6 +280,7 @@ fn replay_recording(path: &Path, tol: f64, gate: f32) -> Option<Vec<HopRecord>> 
                         state: "locked",
                         string_num: held_idx.map(|i| 6 - i),
                         display_cents: m.display_cents,
+                        spread_cents: m.spread_cents,
                         in_tune_confirmed: m.in_tune_confirmed,
                         decay_frozen: m.decay_frozen,
                     });
@@ -289,6 +293,7 @@ fn replay_recording(path: &Path, tol: f64, gate: f32) -> Option<Vec<HopRecord>> 
                         state: "identifying",
                         string_num: None,
                         display_cents: 0.0,
+                        spread_cents: 0.0,
                         in_tune_confirmed: false,
                         decay_frozen: false,
                     });
@@ -304,6 +309,7 @@ fn replay_recording(path: &Path, tol: f64, gate: f32) -> Option<Vec<HopRecord>> 
                     state: "inactive",
                     string_num: None,
                     display_cents: 0.0,
+                    spread_cents: 0.0,
                     in_tune_confirmed: false,
                     decay_frozen: false,
                 });
@@ -347,7 +353,19 @@ fn real_guitar_corpus_invariants() {
             let mut last_locked = None;
             let mut in_id_from_lock = false;
 
+            let mut unlocked_deltas = Vec::new();
+            let mut unlocked_spreads = Vec::new();
+            let mut reversals = 0usize;
+            let mut prev_unlocked_str = None;
+            let mut prev_unlocked_disp = None;
+            let mut prev_dir = 0i8;
+
             for h in &hops {
+                assert!(
+                    h.spread_cents.is_finite() && (0.0..=25.0).contains(&h.spread_cents),
+                    "{name} tol={tol}: invalid spread_cents={}",
+                    h.spread_cents
+                );
                 if h.state == "locked" {
                     if in_id_from_lock {
                         if last_locked == h.string_num {
@@ -358,12 +376,38 @@ fn real_guitar_corpus_invariants() {
                     last_locked = h.string_num;
                     if h.in_tune_confirmed {
                         total_conf += 1;
+                        assert_eq!(
+                            h.spread_cents, 0.0,
+                            "{name} tol={tol}: non-zero spread while confirmed green"
+                        );
                         if h.display_cents != 0.0 {
                             green_nonzero += 1;
                         }
                         if h.display_cents.abs() > tol + 0.01 {
                             bad_conf += 1;
                         }
+                        prev_unlocked_str = h.string_num;
+                        prev_unlocked_disp = Some(h.display_cents);
+                        prev_dir = 0;
+                    } else {
+                        unlocked_spreads.push(h.spread_cents);
+                        if prev_unlocked_str == h.string_num {
+                            if let Some(pd) = prev_unlocked_disp {
+                                let d = h.display_cents - pd;
+                                unlocked_deltas.push(d.abs());
+                                if d.abs() >= 0.15 {
+                                    let dir = if d > 0.0 { 1 } else { -1 };
+                                    if prev_dir != 0 && dir != prev_dir {
+                                        reversals += 1;
+                                    }
+                                    prev_dir = dir;
+                                }
+                            }
+                        } else {
+                            prev_dir = 0;
+                        }
+                        prev_unlocked_str = h.string_num;
+                        prev_unlocked_disp = Some(h.display_cents);
                     }
                     if h.decay_frozen {
                         total_frozen += 1;
@@ -371,16 +415,34 @@ fn real_guitar_corpus_invariants() {
                             frozen_unconf += 1;
                         }
                     }
-                } else if h.state == "identifying" && prev_state == "locked" {
-                    in_id_from_lock = true;
-                } else if h.state == "silent" || h.state == "inactive" {
-                    in_id_from_lock = false;
+                } else {
+                    prev_unlocked_str = None;
+                    prev_unlocked_disp = None;
+                    prev_dir = 0;
+                    if h.state == "identifying" && prev_state == "locked" {
+                        in_id_from_lock = true;
+                    } else if h.state == "silent" || h.state == "inactive" {
+                        in_id_from_lock = false;
+                    }
                 }
                 prev_state = h.state;
             }
+            unlocked_deltas.sort_by(f64::total_cmp);
+            unlocked_spreads.sort_by(f64::total_cmp);
+            let pct = |xs: &[f64], p: f64| -> f64 {
+                if xs.is_empty() {
+                    0.0
+                } else {
+                    xs[((xs.len() - 1) as f64 * p).floor() as usize]
+                }
+            };
 
             eprintln!(
-                "real_guitar {name} tol={tol}: conf={total_conf} frozen={total_frozen} same_drops={same_str_drops} bad={bad_conf} frz_unconf={frozen_unconf} green_nz={green_nonzero}"
+                "real_guitar {name} tol={tol}: conf={total_conf} frozen={total_frozen} same_drops={same_str_drops} bad={bad_conf} frz_unconf={frozen_unconf} green_nz={green_nonzero} | d_p50={:.3} d_p95={:.3} rev={reversals} sp_p50={:.2} sp_p95={:.2}",
+                pct(&unlocked_deltas, 0.5),
+                pct(&unlocked_deltas, 0.95),
+                pct(&unlocked_spreads, 0.5),
+                pct(&unlocked_spreads, 0.95),
             );
             assert_eq!(bad_conf, 0, "{name} tol={tol}: bad confirmed");
             assert_eq!(frozen_unconf, 0, "{name} tol={tol}: frozen while unconfirmed");
