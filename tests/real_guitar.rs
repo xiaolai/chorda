@@ -202,7 +202,7 @@ fn replay_recording(
                 });
             }
             Decision::Identifying => {
-                if let Some(m) = meter.on_identifying() {
+                if let Some(m) = meter.on_identifying_with_rms(frame.rms) {
                     out.push(HopRecord {
                         time_sec,
                         rms: frame.rms,
@@ -448,9 +448,7 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
             prev_str = h.string_num;
             prev_disp = Some(h.display_cents);
             prev_raw = (h.instant_cents != 0.0).then_some(h.instant_cents);
-            if !h.held_from_id {
-                prev_rms = h.rms;
-            }
+            prev_rms = h.rms;
 
             if h.decay_frozen {
                 m.frozen += 1;
@@ -628,11 +626,25 @@ fn real_guitar_corpus_invariants() {
                     m.tuned_mask_regressions
                 );
             }
+            if name == "ce82" || name == "336b" || name == "20a5" {
+                assert_eq!(
+                    m.tuned_mask_regressions, 0,
+                    "{name} tol={tol}: tuned_mask_regressions={}",
+                    m.tuned_mask_regressions
+                );
+            }
             if name == "031f" {
                 assert!(
                     m.pegged_pct <= 18.0,
                     "{name} tol={tol}: pegged_pct={:.2}% > 18.0%",
                     m.pegged_pct
+                );
+                // Raw 8192-pt Hann DFT confirms S4 (D3) genuinely rings +5.6..+10.0c sharp
+                // across 3 plucks (80.15..86.75s) before being tuned back to +1.2..+1.7c at 88.2s.
+                assert!(
+                    m.tuned_mask_regressions <= 1,
+                    "031f tol={tol}: tuned_mask_regressions={} > 1",
+                    m.tuned_mask_regressions
                 );
             }
             if name == "336b" {

@@ -184,11 +184,22 @@ impl DisplayMeter {
     /// Rides through brief pick-attack `Identifying` transients (`<= transient_id_hold_us`)
     /// without wiping ballistics or dropping `has_active_lock` gate hysteresis.
     pub fn on_identifying(&mut self) -> Option<MeterReading> {
+        self.on_identifying_with_rms(self.prev_rms)
+    }
+
+    /// Same as [`Self::on_identifying`], but updates `prev_rms` (and `lock_peak_rms`)
+    /// while unfrozen so a transient RMS swell during `Identifying` cannot leave a stale
+    /// `prev_rms` that falsely triggers `rising_onset` and wipes Kalman state on re-lock.
+    pub fn on_identifying_with_rms(&mut self, rms: f64) -> Option<MeterReading> {
         if self.has_active_lock && self.transient_id_elapsed_us < self.cfg.transient_id_hold_us {
             if let Some(mut held) = self.last_reading {
                 self.transient_id_elapsed_us = self
                     .transient_id_elapsed_us
                     .saturating_add(self.cfg.hop_dt_us);
+                if !self.decay_frozen && rms.is_finite() && rms >= 0.0 {
+                    self.prev_rms = rms;
+                    self.lock_peak_rms = self.lock_peak_rms.max(rms);
+                }
                 let keep_green = self.decay_frozen && self.frozen_in_tune_confirmed;
                 held.chime_triggered = false;
                 held.settled = self.decay_frozen;
@@ -881,5 +892,27 @@ mod tests {
         }
         let ms = unlatched_at.expect("expected sustained clean detune to unlatch");
         assert!(ms >= 400, "unlatched too early at {ms} ms (< 400 ms)");
+    }
+
+    #[test]
+    fn on_identifying_with_rms_prevents_stale_rising_onset_teleport() {
+        let mut meter = DisplayMeter::new(MeterConfig {
+            hop_dt_us: 10_000,
+            ..Default::default()
+        });
+        for _ in 0..10 {
+            meter.update(inp(5.0, 0.005, 3.0, false));
+        }
+        // RMS swells and begins decaying across 60 ms of Identifying ride-through.
+        for rms in [0.007, 0.009, 0.011, 0.012, 0.0118, 0.0108] {
+            assert!(meter.on_identifying_with_rms(rms).is_some());
+        }
+        // Same-string reacquisition on falling RMS (0.0092 <= 0.0108 * 1.35) must stay clamped.
+        let r = meter.update(inp(36.3, 0.0092, 3.0, true));
+        assert!(
+            (r.display_cents - 5.0).abs() <= 18.5,
+            "expected slew-clamped reacquisition, got {}",
+            r.display_cents
+        );
     }
 }

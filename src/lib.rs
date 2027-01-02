@@ -242,7 +242,7 @@ pub struct Tracker {
     active: Option<Pluck>,
     /// Isolated transient contender (never shadows or mutates `active`).
     challenger: Option<Candidate>,
-    /// Consecutive non-matching hops against `active` (retires chaotic immortal `active` at 3).
+    /// Consecutive non-matching hops against `active` (retires chaotic immortal `active` at `acq_hold_hops()`).
     miss_streak: u8,
     extreme_detune_hops: u8,
     extreme_detune_slot: Option<usize>,
