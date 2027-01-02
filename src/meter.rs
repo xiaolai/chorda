@@ -62,7 +62,11 @@ impl Default for MeterConfig {
 /// Per-hop locked observation fed into [`DisplayMeter::update`].
 #[derive(Clone, Copy, Debug)]
 pub struct MeterInput {
+    /// Display/smoothed cents relative to target (used for One-Euro needle & frozen readout).
     pub raw_cents: f64,
+    /// Unsmoothed instantaneous cents from the raw spectrum (used for settlement, peg-turn
+    /// rejection, and latch/chime accumulation so upstream tracker smoothing cannot mask ramps).
+    pub instant_cents: f64,
     pub rms: f64,
     pub tolerance_cents: f64,
     pub noise_gate_rms: f32,
@@ -277,7 +281,7 @@ impl DisplayMeter {
         if self.decay_frozen {
             let repluck = self.lock_peak_rms > 0.0
                 && input.rms >= self.lock_peak_rms * self.cfg.decay_unfreeze_rms_ratio;
-            let peg_turn = (input.raw_cents - self.frozen_display_cents).abs()
+            let peg_turn = (input.instant_cents - self.frozen_display_cents).abs()
                 > self.cfg.decay_unfreeze_cents
                 && input.rms > f64::from(input.noise_gate_rms) * self.cfg.decay_unfreeze_gate_mult;
             if repluck {
@@ -309,9 +313,9 @@ impl DisplayMeter {
             };
         }
 
-        let settled = self.push_and_check_settled(input.raw_cents, tol, dt_sec);
+        let settled = self.push_and_check_settled(input.instant_cents, tol, dt_sec);
         let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
-        let raw_abs = input.raw_cents.abs();
+        let instant_abs = input.instant_cents.abs();
         let eff_abs = smooth_c.abs();
 
         let is_chromatic = input.chromatic_midi.is_some();
@@ -330,25 +334,25 @@ impl DisplayMeter {
             self.cfg.confirm_stay_hysteresis_cents
         };
 
-        // Visual confirmation uses Schmitt-trigger hysteresis: narrow settled entry,
-        // slightly wider hold that still rejects real peg ramps or step jumps.
+        // Visual confirmation uses Schmitt-trigger hysteresis: narrow settled entry on
+        // instantaneous cents, slightly wider hold that still rejects real peg ramps or jumps.
         let confirmed = if !self.in_tune_confirmed_hold {
-            settled && raw_abs <= tol && eff_abs <= tol
+            settled && instant_abs <= tol && eff_abs <= tol
         } else {
             eff_abs <= tol + stay_margin
-                && raw_abs <= tol + stay_margin + 0.5
+                && instant_abs <= tol + stay_margin + 0.5
                 && self.last_step_abs <= self.cfg.confirm_stay_max_step_cents
                 && self.last_recent_drift_cps <= self.cfg.stability_max_recent_slope_cps
         };
         self.in_tune_confirmed_hold = confirmed;
 
-        // Latch & chime accumulator strictly requires settled, in-tolerance readings
-        // so moving peg turns can never false-latch or chime on lagging One-Euro cents.
+        // Latch & chime accumulator strictly requires settled, in-tolerance instantaneous
+        // readings so moving peg turns can never false-latch or chime on lagged cents.
         let mut chime_triggered = false;
         if let Some(bit) = valid_string_bit {
             if !is_latched {
                 self.out_of_tune_accum_us = 0;
-                if settled && raw_abs <= tol && eff_abs <= tol + 0.4 {
+                if settled && instant_abs <= tol && eff_abs <= tol + 0.4 {
                     self.in_tune_accum_us =
                         self.in_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
                     if self.in_tune_accum_us >= self.cfg.in_tune_confirm_us {
@@ -359,7 +363,7 @@ impl DisplayMeter {
                             self.chime_cooldown_rem_us = self.cfg.chime_cooldown_us;
                         }
                     }
-                } else if !confirmed || !settled || raw_abs > tol + 0.6 {
+                } else if !confirmed || !settled || instant_abs > tol + 0.6 {
                     self.in_tune_accum_us = 0;
                 }
             } else {
@@ -376,9 +380,9 @@ impl DisplayMeter {
                     self.out_of_tune_accum_us = 0;
                 }
             }
-        } else if settled && raw_abs <= tol && eff_abs <= tol + 0.4 {
+        } else if settled && instant_abs <= tol && eff_abs <= tol + 0.4 {
             self.in_tune_accum_us = self.in_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
-        } else if !confirmed || !settled || raw_abs > tol + 0.6 {
+        } else if !confirmed || !settled || instant_abs > tol + 0.6 {
             self.in_tune_accum_us = 0;
         }
 
@@ -491,6 +495,7 @@ mod tests {
     fn inp(raw_cents: f64, rms: f64, tol: f64, acquired: bool) -> MeterInput {
         MeterInput {
             raw_cents,
+            instant_cents: raw_cents,
             rms,
             tolerance_cents: tol,
             noise_gate_rms: 0.0022,
