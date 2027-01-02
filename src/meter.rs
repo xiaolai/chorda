@@ -328,7 +328,7 @@ impl DisplayMeter {
         let instant_step_away = if self.prev_instant_valid {
             let moved_away = input.instant_cents.signum() == self.prev_instant_cents.signum()
                 || self.prev_instant_cents.abs() < 0.1;
-            if moved_away && instant_abs > self.prev_instant_cents.abs() + 0.15 {
+            if moved_away && instant_abs > self.prev_instant_cents.abs() + 0.25 {
                 self.away_streak = self.away_streak.saturating_add(1);
                 instant_abs - self.prev_instant_cents.abs()
             } else {
