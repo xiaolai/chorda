@@ -330,6 +330,7 @@ fn wav_dir() -> PathBuf {
 fn real_guitar_corpus_invariants() {
     let base = wav_dir();
     let cases = [
+        ("20a5", base.join("20270102-105742-20a5/audio.wav")),
         ("336b", base.join("20270102-095027-336b/audio.wav")),
         ("031f", base.join("20270102-083748-031f/audio.wav")),
         ("ce82", base.join("20270101-203413-ce82/audio.wav")),
@@ -448,7 +449,16 @@ fn real_guitar_corpus_invariants() {
             assert_eq!(frozen_unconf, 0, "{name} tol={tol}: frozen while unconfirmed");
             assert_eq!(green_nonzero, 0, "{name} tol={tol}: non-zero display while green");
 
-            if name == "336b" {
+            if name == "20a5" {
+                let s5_conf = hops
+                    .iter()
+                    .filter(|h| h.ts >= 37.5 && h.ts <= 38.4 && h.string_num == Some(5) && h.in_tune_confirmed)
+                    .count();
+                eprintln!("  20a5 s5_37.5_38.4_conf={s5_conf}");
+                if tol == 3.0 {
+                    assert!(s5_conf >= 20, "20a5 tol={tol}: expected >=20 confirmed S5 hops in 37.5..38.4s, got {s5_conf}");
+                }
+            } else if name == "336b" {
                 let s3_early = hops
                     .iter()
                     .filter(|h| h.ts <= 18.0 && h.string_num == Some(3))

@@ -45,7 +45,7 @@ impl Default for MeterConfig {
             unlatch_hysteresis_cents: 2.0,
             unlatch_hold_us: 220_000,
             confirm_stay_hysteresis_cents: 0.6,
-            confirm_stay_max_step_cents: 1.3,
+            confirm_stay_max_step_cents: 2.0,
             chime_cooldown_us: 1_500_000,
             stability_max_slope_cps: 16.0,
             stability_max_recent_slope_cps: 18.0,
@@ -408,33 +408,28 @@ impl DisplayMeter {
         // Track instantaneous departure away from 0c so upstream tracker smoothing
         // can never mask a fast peg turn while alternating beating stays unaffected.
         let instant_abs = input.instant_cents.abs();
-        let instant_step_away = if self.prev_instant_valid {
+        if self.prev_instant_valid {
             let moved_away = input.instant_cents.signum() == self.prev_instant_cents.signum()
                 || self.prev_instant_cents.abs() < 0.1;
             if moved_away && instant_abs > self.prev_instant_cents.abs() + 0.25 {
                 self.away_streak = self.away_streak.saturating_add(1);
-                instant_abs - self.prev_instant_cents.abs()
             } else {
                 self.away_streak = 0;
-                0.0
             }
         } else {
             self.away_streak = 0;
-            0.0
-        };
+        }
         self.prev_instant_cents = input.instant_cents;
         self.prev_instant_valid = true;
         let instant_ramping_out = self.away_streak >= 3
-            || (self.away_streak >= 2
-                && (instant_step_away >= 0.65 || instant_abs > (tol - 0.5).max(0.0)))
-            || (instant_step_away >= 0.8 && instant_abs > (tol - 0.5).max(0.0));
+            || (self.away_streak >= 2 && instant_abs > tol);
 
         let settled = self.push_and_check_settled(input.raw_cents, tol, dt_sec);
         let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
         let env = self
             .envelope
             .push(input.raw_cents, input.rms, self.lock_peak_rms);
-        let _display_c = self.filter_display_one_euro(env.center_cents, dt_sec);
+        let display_c = self.filter_display_one_euro(env.center_cents, dt_sec);
         let eff_abs = smooth_c.abs();
 
         let is_chromatic = input.chromatic_midi.is_some();
@@ -453,8 +448,11 @@ impl DisplayMeter {
             self.cfg.confirm_stay_hysteresis_cents
         };
 
-        let in_zone_steady =
-            settled && !instant_ramping_out && instant_abs <= tol && eff_abs <= tol;
+        let in_zone_steady = settled
+            && !instant_ramping_out
+            && input.raw_cents.abs() <= tol
+            && eff_abs <= tol
+            && display_c.abs() <= tol;
         let reconfirm_us = (self.cfg.in_tune_confirm_us / 2).max(self.cfg.detent_accum_us);
         let required_confirm_us = if is_latched {
             reconfirm_us
@@ -463,23 +461,30 @@ impl DisplayMeter {
         };
 
         // Synchronize visual confirmation with the dwell hold so transient pass-throughs
-        // cannot flash green before settling for `required_confirm_us`.
+        // cannot flash green before settling for `required_confirm_us`, while brief
+        // in-tolerance shimmer leaks rather than cliff-resetting accumulated dwell.
         let confirmed = if !self.in_tune_confirmed_hold {
             if in_zone_steady {
                 self.in_tune_accum_us = self
                     .in_tune_accum_us
                     .saturating_add(self.cfg.hop_dt_us)
                     .min(self.cfg.in_tune_confirm_us);
+            } else if !instant_ramping_out && input.raw_cents.abs() <= tol && eff_abs <= tol {
+                self.in_tune_accum_us = self
+                    .in_tune_accum_us
+                    .saturating_sub(self.cfg.hop_dt_us.saturating_mul(2));
             } else {
                 self.in_tune_accum_us = 0;
             }
             in_zone_steady && self.in_tune_accum_us >= required_confirm_us
         } else {
+            let stay_recent_slope_max = (self.cfg.stability_max_recent_slope_cps * 1.6).max(28.0);
+            let inside_tol = eff_abs <= tol && input.raw_cents.abs() <= tol;
             let stay_ok = eff_abs <= tol + stay_margin
-                && instant_abs <= tol + stay_margin + 0.5
+                && input.raw_cents.abs() <= tol + stay_margin + 0.5
                 && !instant_ramping_out
                 && self.last_step_abs <= self.cfg.confirm_stay_max_step_cents
-                && self.last_recent_drift_cps <= self.cfg.stability_max_recent_slope_cps;
+                && (inside_tol || self.last_recent_drift_cps <= stay_recent_slope_max);
             if !stay_ok {
                 self.in_tune_accum_us = 0;
             } else if in_zone_steady {
@@ -770,5 +775,59 @@ mod tests {
             }
         }
         assert!(first_confirm_hop.is_some(), "expected steady +1.8c to confirm");
+    }
+
+    #[test]
+    fn instant_fft_beating_noise_does_not_starve_settled_confirm_or_drop_before_chime() {
+        let mut meter = DisplayMeter::default();
+        let mut confirmed_count = 0usize;
+        for hop in 0..20 {
+            let instant = if hop % 2 == 1 { 3.5 } else { 0.8 };
+            let r = meter.update(MeterInput {
+                raw_cents: 1.7,
+                instant_cents: instant,
+                rms: 0.08,
+                tolerance_cents: 3.0,
+                noise_gate_rms: 0.0018,
+                string_index: Some(1),
+                string_count: 6,
+                chromatic_midi: None,
+                acquired: hop == 0,
+            });
+            if r.in_tune_confirmed {
+                confirmed_count += 1;
+            }
+        }
+        assert!(
+            confirmed_count >= 5,
+            "expected settled +1.7c with ±1.8c instant beating noise to confirm, got {confirmed_count}"
+        );
+
+        // Once confirmed near 0c, a zero-crossing shimmer (+0.40 -> -0.64) must stay green
+        // so an arriving self-chime never rips the lock to muted.
+        let r1 = meter.update(MeterInput {
+            raw_cents: 0.40,
+            instant_cents: 0.40,
+            rms: 0.08,
+            tolerance_cents: 3.0,
+            noise_gate_rms: 0.0018,
+            string_index: Some(1),
+            string_count: 6,
+            chromatic_midi: None,
+            acquired: false,
+        });
+        assert!(r1.in_tune_confirmed, "expected stay confirmed at +0.40c");
+        let r2 = meter.update(MeterInput {
+            raw_cents: -0.64,
+            instant_cents: -0.70,
+            rms: 0.08,
+            tolerance_cents: 3.0,
+            noise_gate_rms: 0.0018,
+            string_index: Some(1),
+            string_count: 6,
+            chromatic_midi: None,
+            acquired: false,
+        });
+        assert!(r2.in_tune_confirmed, "expected stay confirmed on +0.40 -> -0.64 zero-crossing shimmer");
     }
 }
