@@ -76,6 +76,24 @@ impl PitchKalman {
         self.c
     }
 
+    /// Clamps the filter's position estimate within `prev ± max_step` (zeroing
+    /// velocity if clamped) to prevent noisy decaying hops from teleporting display cents.
+    pub(crate) fn clamp_step(&mut self, prev: f64, max_step: f64) -> f64 {
+        if !prev.is_finite() || !max_step.is_finite() || max_step <= 0.0 {
+            return self.c;
+        }
+        let lo = prev - max_step;
+        let hi = prev + max_step;
+        if self.c < lo {
+            self.c = lo;
+            self.v = 0.0;
+        } else if self.c > hi {
+            self.c = hi;
+            self.v = 0.0;
+        }
+        self.c
+    }
+
     /// Updates the filter with one raw `instant_cents` observation and returns
     /// smoothed pitch, rate (`cents/s`), posterior std-dev, and `spread_cents`.
     pub(crate) fn update(

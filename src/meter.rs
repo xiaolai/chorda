@@ -39,7 +39,7 @@ impl Default for MeterConfig {
             hop_dt_us: 20_000,
             in_tune_confirm_us: 140_000,
             unlatch_hysteresis_cents: 2.0,
-            unlatch_hold_us: 220_000,
+            unlatch_hold_us: 400_000,
             confirm_stay_hysteresis_cents: 0.6,
             confirm_max_rate_cps: 16.0,
             stay_max_rate_cps: 28.0,
@@ -307,18 +307,27 @@ impl DisplayMeter {
         let dt_sec = self.cfg.hop_dt_us as f64 / 1_000_000.0;
         let tol = input.tolerance_cents;
 
+        let had_active_lock = self.has_active_lock;
+        let prev_rms_snap = self.prev_rms;
+        let prev_disp_snap = self.last_reading.map(|r| r.display_cents);
+        let rising_onset =
+            had_active_lock && prev_rms_snap > 0.0 && input.rms > prev_rms_snap * 1.35;
+        let same_as_prev_lock = had_active_lock
+            && if input.chromatic_midi.is_some() {
+                self.chromatic_note_midi == input.chromatic_midi
+            } else {
+                self.active_string.is_some() && self.active_string == input.string_index
+            };
+        let mut bounded_decay_hop = false;
+
         if input.acquired {
-            let same_string = self.has_active_lock
-                && if input.chromatic_midi.is_some() {
-                    self.chromatic_note_midi == input.chromatic_midi
-                } else {
-                    self.active_string.is_some() && self.active_string == input.string_index
-                };
-            let falling_rms = self.has_active_lock && input.rms <= self.prev_rms * 1.35;
+            let same_string = same_as_prev_lock;
+            let falling_rms = had_active_lock && !rising_onset;
             if same_string && falling_rms && !self.decay_frozen {
-                // Micro-reacquisition on the same decaying string: inflate variance instead
-                // of wiping the Kalman velocity/position estimate or dwell history completely.
-                self.kalman.inflate_covariance(9.0);
+                // Micro-reacquisition on the same decaying string: bound variance inflation
+                // and gate outlier jumps instead of wiping Kalman state or teleporting display.
+                self.kalman.inflate_covariance(2.5);
+                bounded_decay_hop = true;
                 self.in_tune_accum_us = self
                     .in_tune_accum_us
                     .saturating_sub(self.cfg.hop_dt_us.saturating_mul(2));
@@ -330,6 +339,8 @@ impl DisplayMeter {
                 self.chromatic_note_midi = input.chromatic_midi;
                 self.reset_ballistics(input.rms);
             }
+        } else if same_as_prev_lock && !rising_onset && !self.decay_frozen {
+            bounded_decay_hop = true;
         } else if input.chromatic_midi.is_some() {
             if self.chromatic_note_midi != input.chromatic_midi {
                 self.chromatic_note_midi = input.chromatic_midi;
@@ -412,15 +423,33 @@ impl DisplayMeter {
             self.away_streak >= 3 || (self.away_streak >= 2 && instant_abs > tol);
 
         // Feed unsmoothed instant_cents directly into PitchKalman so upstream smoothing
-        // never conceals peg turns or delays step response.
-        let k = self.kalman.update(
-            input.instant_cents,
+        // never conceals peg turns or delays step response. On non-rising same-string
+        // hops, bound single-hop innovation/slew so decaying noise spikes cannot teleport.
+        let decay_max_step = (18.0 * (dt_sec / 0.01)).clamp(15.0, 20.0);
+        let z_obs = if bounded_decay_hop {
+            if let Some(prev_d) = prev_disp_snap {
+                input
+                    .instant_cents
+                    .clamp(prev_d - decay_max_step, prev_d + decay_max_step)
+            } else {
+                input.instant_cents
+            }
+        } else {
+            input.instant_cents
+        };
+        let mut k = self.kalman.update(
+            z_obs,
             input.rms,
             input.noise_gate_rms,
             input.confidence,
             input.harmonic_fit,
             dt_sec,
         );
+        if bounded_decay_hop {
+            if let Some(prev_d) = prev_disp_snap {
+                k.cents = self.kalman.clamp_step(prev_d, decay_max_step);
+            }
+        }
         let c = k.cents;
         let rate = k.velocity_cps.abs();
         let std_dev = k.std_dev_cents;
@@ -493,7 +522,12 @@ impl DisplayMeter {
                         self.chime_cooldown_rem_us = self.cfg.chime_cooldown_us;
                     }
                 }
-            } else if c.abs() > tol + self.cfg.unlatch_hysteresis_cents {
+            } else if settled
+                && c.abs() > tol + self.cfg.unlatch_hysteresis_cents
+                && input.confidence >= 0.55
+                && input.harmonic_fit >= 0.45
+                && input.rms > f64::from(input.noise_gate_rms) * 2.0
+            {
                 self.out_of_tune_accum_us =
                     self.out_of_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
                 if self.out_of_tune_accum_us >= self.cfg.unlatch_hold_us {
@@ -752,5 +786,100 @@ mod tests {
         assert!(meter.update(inp(0.5, 0.06, 3.0, false)).in_tune_confirmed);
         let r = meter.update(inp(0.6, 0.05, 3.0, true));
         assert!(r.in_tune_progress > 0.5, "expected dwell preserved on falling-RMS reacq, got {}", r.in_tune_progress);
+    }
+
+    #[test]
+    fn decaying_same_string_spike_is_slew_clamped_and_unlatch_requires_400ms_quality() {
+        let mut meter = DisplayMeter::new(MeterConfig {
+            hop_dt_us: 10_000,
+            ..Default::default()
+        });
+        // Latch string 4 near 0c at steady RMS.
+        for h in 0..30 {
+            meter.update(inp(0.0, 0.06, 3.0, h == 0));
+        }
+        assert_ne!(meter.tuned_mask() & (1 << 4), 0);
+
+        // Decaying spike (+130c) must NOT teleport > 18c in a single 10 ms hop.
+        let jumped = meter.update(MeterInput {
+            raw_cents: 130.0,
+            instant_cents: 130.0,
+            rms: 0.05,
+            tolerance_cents: 3.0,
+            noise_gate_rms: 0.0018,
+            confidence: 0.85,
+            harmonic_fit: 0.9,
+            string_index: Some(4),
+            string_count: 6,
+            chromatic_midi: None,
+            acquired: true,
+        });
+        assert!(
+            jumped.display_cents <= 18.01,
+            "decaying reacq teleported to {}c (> 18c)",
+            jumped.display_cents
+        );
+
+        // Low harmonic_fit (0.30 < 0.45) or low confidence (0.40 < 0.55) or low rms (0.003 <= 2*0.0018)
+        // must NEVER clear the latched bit even across 600 ms.
+        for (conf, fit, rms) in [(0.85, 0.30, 0.05), (0.40, 0.90, 0.05), (0.85, 0.90, 0.003)] {
+            let mut m = DisplayMeter::new(MeterConfig {
+                hop_dt_us: 10_000,
+                ..Default::default()
+            });
+            for h in 0..30 {
+                m.update(inp(0.0, 0.06, 3.0, h == 0));
+            }
+            for _ in 0..60 {
+                m.update(MeterInput {
+                    raw_cents: 12.0,
+                    instant_cents: 12.0,
+                    rms,
+                    tolerance_cents: 3.0,
+                    noise_gate_rms: 0.0018,
+                    confidence: conf,
+                    harmonic_fit: fit,
+                    string_index: Some(4),
+                    string_count: 6,
+                    chromatic_midi: None,
+                    acquired: false,
+                });
+            }
+            assert_ne!(
+                m.tuned_mask() & (1 << 4),
+                0,
+                "unlatched despite conf={conf} fit={fit} rms={rms}"
+            );
+        }
+
+        // Sustained high-confidence/high-fit/settled +12c at rms=0.05 unlatches after >= 400 ms.
+        let mut m2 = DisplayMeter::new(MeterConfig {
+            hop_dt_us: 10_000,
+            ..Default::default()
+        });
+        for h in 0..30 {
+            m2.update(inp(0.0, 0.06, 3.0, h == 0));
+        }
+        let mut unlatched_at = None;
+        for h in 1..=70 {
+            let r = m2.update(MeterInput {
+                raw_cents: 12.0,
+                instant_cents: 12.0,
+                rms: 0.05,
+                tolerance_cents: 3.0,
+                noise_gate_rms: 0.0018,
+                confidence: 0.85,
+                harmonic_fit: 0.90,
+                string_index: Some(4),
+                string_count: 6,
+                chromatic_midi: None,
+                acquired: false,
+            });
+            if (r.tuned_mask & (1 << 4)) == 0 && unlatched_at.is_none() {
+                unlatched_at = Some(h * 10);
+            }
+        }
+        let ms = unlatched_at.expect("expected sustained clean detune to unlatch");
+        assert!(ms >= 400, "unlatched too early at {ms} ms (< 400 ms)");
     }
 }

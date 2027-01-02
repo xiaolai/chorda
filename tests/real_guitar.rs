@@ -52,13 +52,19 @@ fn load_wav_mono(path: &Path) -> Option<(f64, Vec<f32>)> {
 }
 
 struct HopRecord {
+    time_sec: f64,
+    rms: f64,
     state: &'static str,
     string_num: Option<usize>,
+    raw_cents: f64,
     instant_cents: f64,
     display_cents: f64,
     spread_cents: f64,
     in_tune_confirmed: bool,
     decay_frozen: bool,
+    held_from_id: bool,
+    chime_triggered: bool,
+    tuned_mask: u16,
     acquired: bool,
     confidence: f32,
     harmonic_fit: f32,
@@ -87,8 +93,11 @@ fn replay_recording(
     let mut lock_hold_us = 0u64;
     let mut out = Vec::new();
     let hop_dt_us = fe.hop_dt_us();
+    let mut hop_idx = 0usize;
 
     fe.push_samples(&samples, |frame| {
+        let time_sec = (hop_idx as f64) * (hop_dt_us as f64 / 1_000_000.0);
+        hop_idx += 1;
         meter.tick_hop();
         let eff_gate = if meter.has_active_lock() {
             f64::from(gate) * 0.50
@@ -102,13 +111,19 @@ fn replay_recording(
             held_idx = None;
             lock_hold_us = 0;
             out.push(HopRecord {
+                time_sec,
+                rms: frame.rms,
                 state: "silent",
                 string_num: None,
+                raw_cents: 0.0,
                 instant_cents: 0.0,
                 display_cents: 0.0,
                 spread_cents: 0.0,
                 in_tune_confirmed: false,
                 decay_frozen: false,
+                held_from_id: false,
+                chime_triggered: false,
+                tuned_mask: meter.tuned_mask(),
                 acquired: false,
                 confidence: 0.0,
                 harmonic_fit: 0.0,
@@ -168,13 +183,19 @@ fn replay_recording(
                 });
                 held_idx = Some(index);
                 out.push(HopRecord {
+                    time_sec,
+                    rms: frame.rms,
                     state: "locked",
                     string_num: Some(6 - index),
+                    raw_cents: cents,
                     instant_cents,
                     display_cents: m.display_cents,
                     spread_cents: m.spread_cents,
                     in_tune_confirmed: m.in_tune_confirmed,
                     decay_frozen: m.decay_frozen,
+                    held_from_id: false,
+                    chime_triggered: m.chime_triggered,
+                    tuned_mask: m.tuned_mask,
                     acquired: acquired || switched,
                     confidence,
                     harmonic_fit,
@@ -183,13 +204,19 @@ fn replay_recording(
             Decision::Identifying => {
                 if let Some(m) = meter.on_identifying() {
                     out.push(HopRecord {
+                        time_sec,
+                        rms: frame.rms,
                         state: "locked",
                         string_num: held_idx.map(|i| 6 - i),
+                        raw_cents: 0.0,
                         instant_cents: 0.0,
                         display_cents: m.display_cents,
                         spread_cents: m.spread_cents,
                         in_tune_confirmed: m.in_tune_confirmed,
                         decay_frozen: m.decay_frozen,
+                        held_from_id: true,
+                        chime_triggered: m.chime_triggered,
+                        tuned_mask: m.tuned_mask,
                         acquired: false,
                         confidence: 0.0,
                         harmonic_fit: 0.0,
@@ -199,32 +226,72 @@ fn replay_recording(
                     held_idx = None;
                     lock_hold_us = 0;
                     out.push(HopRecord {
+                        time_sec,
+                        rms: frame.rms,
                         state: "identifying",
                         string_num: None,
+                        raw_cents: 0.0,
                         instant_cents: 0.0,
                         display_cents: 0.0,
                         spread_cents: 0.0,
                         in_tune_confirmed: false,
                         decay_frozen: false,
+                        held_from_id: false,
+                        chime_triggered: false,
+                        tuned_mask: meter.tuned_mask(),
                         acquired: false,
                         confidence: 0.0,
                         harmonic_fit: 0.0,
                     });
                 }
             }
-            _ => {
+            Decision::Noise => {
                 meter.clear_lock();
                 stiffness.reset();
                 held_idx = None;
                 lock_hold_us = 0;
                 out.push(HopRecord {
-                    state: "inactive",
+                    time_sec,
+                    rms: frame.rms,
+                    state: "noise",
                     string_num: None,
+                    raw_cents: 0.0,
                     instant_cents: 0.0,
                     display_cents: 0.0,
                     spread_cents: 0.0,
                     in_tune_confirmed: false,
                     decay_frozen: false,
+                    held_from_id: false,
+                    chime_triggered: false,
+                    tuned_mask: meter.tuned_mask(),
+                    acquired: false,
+                    confidence: 0.0,
+                    harmonic_fit: 0.0,
+                });
+            }
+            other => {
+                meter.clear_lock();
+                stiffness.reset();
+                held_idx = None;
+                lock_hold_us = 0;
+                out.push(HopRecord {
+                    time_sec,
+                    rms: frame.rms,
+                    state: if matches!(other, Decision::Muted) {
+                        "muted"
+                    } else {
+                        "inactive"
+                    },
+                    string_num: None,
+                    raw_cents: 0.0,
+                    instant_cents: 0.0,
+                    display_cents: 0.0,
+                    spread_cents: 0.0,
+                    in_tune_confirmed: false,
+                    decay_frozen: false,
+                    held_from_id: false,
+                    chime_triggered: false,
+                    tuned_mask: meter.tuned_mask(),
                     acquired: false,
                     confidence: 0.0,
                     harmonic_fit: 0.0,
@@ -237,9 +304,17 @@ fn replay_recording(
 
 #[derive(Default)]
 struct Metrics {
+    locked_hops: usize,
     conf: usize,
     frozen: usize,
     same_drops: usize,
+    noise_hops: usize,
+    chimes: usize,
+    tuned_mask_regressions: usize,
+    pegged_pct: f64,
+    max_same_jump: f64,
+    max_jump_at: (f64, usize, f64, f64),
+    s6_flat_wrong_string: usize,
     bad_conf: usize,
     frz_unconf: usize,
     muted: usize,
@@ -277,7 +352,10 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
     let mut prev_str = None;
     let mut prev_disp: Option<f64> = None;
     let mut prev_raw: Option<f64> = None;
+    let mut prev_rms: f64 = 0.0;
+    let mut prev_mask: u16 = 0;
     let mut prev_dir = 0i8;
+    let mut pegged_hops = 0usize;
 
     for h in hops {
         assert!(
@@ -285,7 +363,32 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
             "{name} tol={tol}: invalid spread_cents={}",
             h.spread_cents
         );
+        if h.state == "noise" {
+            m.noise_hops += 1;
+        }
+        if h.state == "muted" {
+            m.muted += 1;
+        }
+        let cleared = prev_mask & !h.tuned_mask;
+        if cleared != 0 {
+            m.tuned_mask_regressions += cleared.count_ones() as usize;
+        }
+        prev_mask = h.tuned_mask;
+        if h.chime_triggered {
+            m.chimes += 1;
+        }
+
         if h.state == "locked" {
+            m.locked_hops += 1;
+            if h.raw_cents.abs() > 50.0 {
+                pegged_hops += 1;
+            }
+            if name == "ce82"
+                && (1.5..=2.5).contains(&h.time_sec)
+                && h.string_num.is_some_and(|s| s != 6)
+            {
+                m.s6_flat_wrong_string += 1;
+            }
             if h.acquired {
                 m.total_acq += 1;
                 if h.confidence < 0.25 && h.harmonic_fit < 0.35 {
@@ -312,6 +415,16 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
             if prev_str == h.string_num && !h.decay_frozen {
                 if let Some(pd) = prev_disp {
                     let d = h.display_cents - pd;
+                    let rising_onset = prev_rms > 0.0 && h.rms > prev_rms * 1.35;
+                    if !rising_onset && !h.held_from_id && d.abs() > m.max_same_jump {
+                        m.max_same_jump = d.abs();
+                        m.max_jump_at = (
+                            h.time_sec,
+                            h.string_num.unwrap_or(0),
+                            pd,
+                            h.display_cents,
+                        );
+                    }
                     deltas.push(d.abs());
                     if d.abs() >= 0.15 {
                         let dir = if d > 0.0 { 1 } else { -1 };
@@ -335,6 +448,9 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
             prev_str = h.string_num;
             prev_disp = Some(h.display_cents);
             prev_raw = (h.instant_cents != 0.0).then_some(h.instant_cents);
+            if !h.held_from_id {
+                prev_rms = h.rms;
+            }
 
             if h.decay_frozen {
                 m.frozen += 1;
@@ -346,10 +462,11 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
             prev_str = None;
             prev_disp = None;
             prev_raw = None;
+            prev_rms = 0.0;
             prev_dir = 0;
             if h.state == "identifying" && prev_state == "locked" {
                 in_id_from_lock = true;
-            } else if h.state == "silent" || h.state == "inactive" {
+            } else if h.state == "silent" || h.state == "inactive" || h.state == "noise" {
                 in_id_from_lock = false;
             }
         }
@@ -359,6 +476,11 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
     deltas.sort_by(f64::total_cmp);
     raw_deltas.sort_by(f64::total_cmp);
     spreads.sort_by(f64::total_cmp);
+    m.pegged_pct = if m.locked_hops > 0 {
+        100.0 * pegged_hops as f64 / m.locked_hops as f64
+    } else {
+        0.0
+    };
     m.d_p50 = pct(&deltas, 0.50);
     m.d_p95 = pct(&deltas, 0.95);
     m.d_p99 = pct(&deltas, 0.99);
@@ -383,20 +505,26 @@ fn real_guitar_corpus_invariants() {
         ("ce82", base.join("20270101-203413-ce82/audio.wav")),
     ];
 
-    eprintln!("=== Stiffness A/B (raw |delta_cents| p95/p99, tol=3.0) ===");
-    for (name, path) in &cases {
-        if !path.exists() {
-            continue;
+    if std::env::var_os("CHORDA_STIFFNESS_AB").is_some() {
+        eprintln!("=== Stiffness A/B (raw |delta_cents| p95/p99, tol=3.0) ===");
+        for (name, path) in &cases {
+            if !path.exists() {
+                continue;
+            }
+            let off = summarize(&replay_recording(path, 3.0, 0.0018, false).unwrap(), 3.0, name);
+            let on = summarize(&replay_recording(path, 3.0, 0.0018, true).unwrap(), 3.0, name);
+            eprintln!(
+                "  {name}: OFF raw_p95={:.3} raw_p99={:.3} | ON raw_p95={:.3} raw_p99={:.3}",
+                off.raw_d_p95, off.raw_d_p99, on.raw_d_p95, on.raw_d_p99
+            );
         }
-        let off = summarize(&replay_recording(path, 3.0, 0.0018, false).unwrap(), 3.0, name);
-        let on = summarize(&replay_recording(path, 3.0, 0.0018, true).unwrap(), 3.0, name);
-        eprintln!(
-            "  {name}: OFF raw_p95={:.3} raw_p99={:.3} | ON raw_p95={:.3} raw_p99={:.3}",
-            off.raw_d_p95, off.raw_d_p99, on.raw_d_p95, on.raw_d_p99
-        );
     }
 
-    eprintln!("=== Corpus Invariants (default StiffnessEstimator={}) ===", StiffnessEstimator::DEFAULT_ENABLED);
+    let diag_only = std::env::var_os("CHORDA_DIAG_ONLY").is_some();
+    eprintln!(
+        "=== Corpus Invariants (default StiffnessEstimator={}) ===",
+        StiffnessEstimator::DEFAULT_ENABLED
+    );
     let mut ran_any = false;
     for (name, path) in cases {
         if !path.exists() {
@@ -418,10 +546,20 @@ fn real_guitar_corpus_invariants() {
                 0.0
             };
             eprintln!(
-                "real_guitar {name} tol={tol}: conf={} frozen={} same_drops={} bad={} frz_unconf={} muted={} acq={} scrape={:.1}% (either_low={}/{}, {:.1}%) | d_p50={:.3} d_p95={:.3} d_p99={:.3} raw_p95={:.3} raw_p99={:.3} rev={} rev_unc={} sp_p50={:.2} sp_p95={:.2}",
+                "real_guitar {name} tol={tol}: conf={} frozen={} same_drops={} noise={} chimes={} tm_reg={} pegged={:.1}% s6_wrong={} max_jump={:.2}c@{:.2}s(S{} {:.1}->{:.1}) bad={} frz_unconf={} muted={} acq={} scrape={:.1}% (either_low={}/{}, {:.1}%) | d_p50={:.3} d_p95={:.3} d_p99={:.3} raw_p95={:.3} raw_p99={:.3} rev={} rev_unc={} sp_p50={:.2} sp_p95={:.2}",
                 m.conf,
                 m.frozen,
                 m.same_drops,
+                m.noise_hops,
+                m.chimes,
+                m.tuned_mask_regressions,
+                m.pegged_pct,
+                m.s6_flat_wrong_string,
+                m.max_same_jump,
+                m.max_jump_at.0,
+                m.max_jump_at.1,
+                m.max_jump_at.2,
+                m.max_jump_at.3,
                 m.bad_conf,
                 m.frz_unconf,
                 m.muted,
@@ -440,6 +578,9 @@ fn real_guitar_corpus_invariants() {
                 m.sp_p50,
                 m.sp_p95,
             );
+            if diag_only {
+                continue;
+            }
             assert_eq!(m.bad_conf, 0, "{name} tol={tol}: bad confirmed");
             assert_eq!(m.frz_unconf, 0, "{name} tol={tol}: frozen while unconfirmed");
             assert_eq!(m.muted, 0, "{name} tol={tol}: unexpected muted");
@@ -452,6 +593,55 @@ fn real_guitar_corpus_invariants() {
                 "{name} tol={tol}: unbounded display jump d_p95={:.3}",
                 m.d_p95
             );
+            assert!(
+                m.max_same_jump < 25.0,
+                "{name} tol={tol}: max_same_string_display_jump_cents={:.2} >= 25.0 at {:?}",
+                m.max_same_jump,
+                m.max_jump_at
+            );
+            if name == "ce82" {
+                assert_eq!(
+                    m.s6_flat_wrong_string, 0,
+                    "ce82 tol={tol}: 1.5..2.5s s6_flat_wrong_string={}",
+                    m.s6_flat_wrong_string
+                );
+            }
+            if name == "20a5" {
+                assert!(
+                    m.same_drops <= 26,
+                    "20a5 tol={tol}: same_drops={} > 26",
+                    m.same_drops
+                );
+                assert!(
+                    m.noise_hops <= 80,
+                    "20a5 tol={tol}: noise_hops={} > 80",
+                    m.noise_hops
+                );
+                assert!(
+                    m.chimes <= 8,
+                    "20a5 tol={tol}: chimes={} > 8",
+                    m.chimes
+                );
+                assert_eq!(
+                    m.tuned_mask_regressions, 0,
+                    "20a5 tol={tol}: tuned_mask_regressions={}",
+                    m.tuned_mask_regressions
+                );
+            }
+            if name == "031f" {
+                assert!(
+                    m.pegged_pct <= 18.0,
+                    "{name} tol={tol}: pegged_pct={:.2}% > 18.0%",
+                    m.pegged_pct
+                );
+            }
+            if name == "336b" {
+                assert!(
+                    m.pegged_pct <= 28.0,
+                    "{name} tol={tol}: pegged_pct={:.2}% > 28.0%",
+                    m.pegged_pct
+                );
+            }
         }
     }
 

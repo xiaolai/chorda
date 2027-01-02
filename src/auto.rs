@@ -1,8 +1,8 @@
 use crate::{
     pitch::{spectrum_in_range_pv, Spectrum},
     AnalyzedFrame, Decision, Hop, Measurement, Tracker, BINS, EXTREME_DETUNE_CENTS,
-    EXTREME_DETUNE_HOLD_HOPS, MIN_ACQ_CONFIDENCE, MIN_ACQ_HARMONIC_FIT, MPM_MIN_CLARITY,
-    MPM_SEED_MAX_HZ, MPM_SEED_MIN_HZ,
+    LEGACY_HOP_DT_US, MIN_ACQ_CONFIDENCE, MIN_ACQ_HARMONIC_FIT, MPM_MIN_CLARITY,
+    MPM_SEED_MAX_HZ, MPM_SEED_MIN_HZ, NOISE_CLASSIFY_US,
 };
 
 mod survey;
@@ -157,6 +157,7 @@ impl<const N: usize> AutoTuner<N> {
             hop.noise_gate_rms,
             None,
             ignore_chime,
+            LEGACY_HOP_DT_US,
             is_bleed,
         )
     }
@@ -199,6 +200,7 @@ impl<const N: usize> AutoTuner<N> {
             noise_gate_rms,
             mpm_seed,
             ignore_chime,
+            frame.hop_dt_us,
             is_bleed,
         )
     }
@@ -216,6 +218,7 @@ impl<const N: usize> AutoTuner<N> {
         noise_gate_rms: f32,
         mpm_seed: Option<f64>,
         ignore_chime: bool,
+        hop_dt_us: u64,
         is_bleed: impl FnOnce(f64) -> bool,
     ) -> Decision {
         if self.survey.base != targets_hz {
@@ -225,6 +228,7 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.set_ignore_chime(ignore_chime);
             self.survey.base = targets_hz;
         }
+        self.tracker.set_hop_dt_us(hop_dt_us);
         if self.auto_capo {
             self.survey.tick(manual_string);
         }
@@ -318,8 +322,8 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.release();
             return Decision::Muted;
         }
-        // 180 ms of stable evidence, longer than the ~150 ms attack.
-        const SETTLED: u8 = crate::SETTLED;
+        // 200 ms of stable evidence (scaled cleanly across 10 ms / 20 ms hops).
+        let settled_hops = self.tracker.settled_hops();
         // Measure once against the current fret across ALL instruments (N = 1..=12).
         let previous_pair = self.tracker.locked_pair();
         let previous = previous_pair.map_or(0.0, |(_, hz)| f64::from(hz));
@@ -417,7 +421,7 @@ impl<const N: usize> AutoTuner<N> {
                 && (r / r.round() - 1.0).abs() < 0.018
                 && (r > 2.5 || bin(note.hz) > bin(hz));
             let overtone = (2.0 * r - 1.0).abs() < 0.012
-                && held >= SETTLED
+                && held >= settled_hops
                 && old.is_some_and(|p| (p / previous - 1.0).abs() < 0.012);
             if (subharmonic || overtone)
                 && Self::offset(note.hz, self.survey.base[note.index] * scale).is_some()
@@ -493,14 +497,23 @@ impl<const N: usize> AutoTuner<N> {
             && !suppress_lock
             && (fit < MIN_ACQ_HARMONIC_FIT || conf < MIN_ACQ_CONFIDENCE)
         {
+            self.tracker.noise_streak_us = self
+                .tracker
+                .noise_streak_us
+                .saturating_add(self.tracker.hop_dt_us);
             self.pitch = Some(observation);
-            return if self.tracker.active.is_none() {
+            return if self.tracker.active.is_none()
+                && (self.tracker.hop_dt_us >= LEGACY_HOP_DT_US
+                    || self.tracker.noise_streak_us >= NOISE_CLASSIFY_US)
+            {
                 Decision::Noise
             } else {
                 Decision::Identifying
             };
         }
-        // Unified EXTREME_DETUNE_CENTS hold across all instruments.
+        self.tracker.noise_streak_us = 0;
+        // Unified EXTREME_DETUNE_CENTS hold across all instruments (wall-clock scaled).
+        let ext_hold = self.tracker.extreme_detune_hold_hops();
         if let Some(s) = slot {
             let raw_cents = 1200.0 * (step_hz / scaled_targets[s]).log2();
             if manual_string.is_none()
@@ -515,7 +528,7 @@ impl<const N: usize> AutoTuner<N> {
                     self.tracker.extreme_detune_slot = Some(s);
                     self.tracker.extreme_detune_hops = 1;
                 }
-                if self.tracker.extreme_detune_hops < EXTREME_DETUNE_HOLD_HOPS {
+                if self.tracker.extreme_detune_hops < ext_hold {
                     self.pitch = Some(observation);
                     return Decision::Identifying;
                 }
@@ -552,7 +565,7 @@ impl<const N: usize> AutoTuner<N> {
         // Retune fires ONLY on `direct && settled && held == SETTLED` after a >=1%
         // pitch turn reset `held` (never on passive decay).
         if self.auto_capo && !voting && !outcome.challenger_active && manual_string.is_none() {
-            if outcome.held >= SETTLED && !outcome.settlement.is_settled() {
+            if outcome.held >= settled_hops && !outcome.settlement.is_settled() {
                 if let Some(tick) = self
                     .survey
                     .commit_settled(outcome.id, hz, observation.primary)
@@ -560,7 +573,7 @@ impl<const N: usize> AutoTuner<N> {
                     self.tracker.record_settlement(outcome.id, tick, outcome.slot);
                     outcome.settlement.mark_settled(tick, outcome.slot);
                 }
-            } else if direct && outcome.held == SETTLED && outcome.settlement.is_settled() {
+            } else if direct && outcome.held == settled_hops && outcome.settlement.is_settled() {
                 if self.survey.retune_by_id(outcome.id, hz) {
                     self.tracker.record_refinement(outcome.id, true);
                     outcome.settlement.mark_refined(true);

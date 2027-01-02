@@ -19,6 +19,10 @@ use source::Sources;
 const BINS: usize = 512;
 const EXTREME_DETUNE_CENTS: f64 = 150.0;
 const EXTREME_DETUNE_HOLD_HOPS: u8 = 3;
+const ACQ_HOLD_US: u64 = 60_000;
+const SETTLED_US: u64 = 200_000;
+const NOISE_CLASSIFY_US: u64 = 120_000;
+const LEGACY_HOP_DT_US: u64 = 20_000;
 const MIDPOINT_HYSTERESIS_EXIT_CENTS: f64 = 285.0;
 const MIDPOINT_HYSTERESIS_MARGIN_CENTS: f64 = 60.0;
 const MIN_ACQ_HARMONIC_FIT: f32 = 0.30;
@@ -242,6 +246,8 @@ pub struct Tracker {
     miss_streak: u8,
     extreme_detune_hops: u8,
     extreme_detune_slot: Option<usize>,
+    hop_dt_us: u64,
+    noise_streak_us: u64,
     ignore_chime: bool,
     pub noise_floor_rms: f32,
     pub measurement: Option<Measurement>,
@@ -259,9 +265,44 @@ impl Tracker {
             miss_streak: 0,
             extreme_detune_hops: 0,
             extreme_detune_slot: None,
+            hop_dt_us: LEGACY_HOP_DT_US,
+            noise_streak_us: 0,
             ignore_chime: false,
             noise_floor_rms,
             measurement: None,
+        }
+    }
+
+    pub(crate) fn set_hop_dt_us(&mut self, hop_dt_us: u64) {
+        self.hop_dt_us = hop_dt_us.max(1);
+    }
+
+    #[inline]
+    pub(crate) fn acq_hold_hops(&self) -> u8 {
+        if self.hop_dt_us >= LEGACY_HOP_DT_US {
+            3
+        } else {
+            ACQ_HOLD_US.div_ceil(self.hop_dt_us).clamp(3, 6) as u8
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extreme_detune_hold_hops(&self) -> u8 {
+        if self.hop_dt_us >= LEGACY_HOP_DT_US {
+            EXTREME_DETUNE_HOLD_HOPS
+        } else {
+            ACQ_HOLD_US.div_ceil(self.hop_dt_us).clamp(3, 6) as u8
+        }
+    }
+
+    #[inline]
+    pub(crate) fn settled_hops(&self) -> u8 {
+        if self.hop_dt_us >= LEGACY_HOP_DT_US {
+            SETTLED
+        } else {
+            SETTLED_US
+                .div_ceil(self.hop_dt_us)
+                .clamp(SETTLED as u64, 20) as u8
         }
     }
 
@@ -299,6 +340,7 @@ impl Tracker {
         self.miss_streak = 0;
         self.extreme_detune_hops = 0;
         self.extreme_detune_slot = None;
+        self.noise_streak_us = 0;
         self.sources = Sources::default();
         self.measurement = None;
     }
@@ -327,6 +369,7 @@ impl Tracker {
     /// frames never contribute to the three-hop acquisition counter.
     pub fn process(&mut self, hop: Hop<'_>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
         let manual_string = hop.manual;
+        self.hop_dt_us = LEGACY_HOP_DT_US;
         self.begin(manual_string);
         let previous_hz = self.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
         let measurement = self.measure_ex(
@@ -365,6 +408,7 @@ impl Tracker {
         is_bleed: impl FnOnce(f64) -> bool,
     ) -> Decision {
         assert!((1..=12).contains(&N));
+        self.hop_dt_us = frame.hop_dt_us.max(1);
         self.begin(manual);
         let previous_hz = self.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
         let mpm_seed = frame.mpm_hz.filter(|&hz| {
@@ -437,13 +481,19 @@ impl Tracker {
             && !source_confirmed
             && (harmonic_fit < MIN_ACQ_HARMONIC_FIT || confidence < MIN_ACQ_CONFIDENCE)
         {
-            return if self.active.is_none() {
+            self.noise_streak_us = self.noise_streak_us.saturating_add(self.hop_dt_us);
+            return if self.active.is_none()
+                && (self.hop_dt_us >= LEGACY_HOP_DT_US
+                    || self.noise_streak_us >= NOISE_CLASSIFY_US)
+            {
                 Decision::Noise
             } else {
                 Decision::Identifying
             };
         }
+        self.noise_streak_us = 0;
         let raw_cents = 1200.0 * (note.hz / targets_hz[note.index]).log2();
+        let ext_hold = self.extreme_detune_hold_hops();
         if manual_string.is_none()
             && prev_locked_slot != Some(note.index)
             && raw_cents.abs() > EXTREME_DETUNE_CENTS
@@ -454,7 +504,7 @@ impl Tracker {
                 self.extreme_detune_slot = Some(note.index);
                 self.extreme_detune_hops = 1;
             }
-            if self.extreme_detune_hops < EXTREME_DETUNE_HOLD_HOPS {
+            if self.extreme_detune_hops < ext_hold {
                 return Decision::Identifying;
             }
         } else {
@@ -501,11 +551,18 @@ impl Tracker {
             }
         };
         measurement.filter(|_| rms >= gate).ok_or_else(|| {
-            self.release();
             if rms < gate {
+                self.release();
                 Decision::Silent
             } else {
-                Decision::Noise
+                let next_streak = self.noise_streak_us.saturating_add(self.hop_dt_us);
+                self.release();
+                self.noise_streak_us = next_streak;
+                if self.hop_dt_us < LEGACY_HOP_DT_US && next_streak < NOISE_CLASSIFY_US {
+                    Decision::Identifying
+                } else {
+                    Decision::Noise
+                }
             }
         })
     }
@@ -656,8 +713,9 @@ impl Tracker {
             } else {
                 match p.phase {
                     PluckPhase::Acquiring { hops } => {
+                        let acq_hold = self.acq_hold_hops();
                         let next_hops = hops.saturating_add(1);
-                        if next_hops >= 3 {
+                        if next_hops >= acq_hold {
                             if let Some(target) = manual_string {
                                 if slot.is_some_and(|s| s != target) {
                                     return self.latch_wrong_string(p, target);
@@ -669,7 +727,7 @@ impl Tracker {
                             acquired = true;
                         } else {
                             p.phase = PluckPhase::Acquiring {
-                                hops: next_hops.min(2),
+                                hops: next_hops.min(acq_hold.saturating_sub(1)),
                             };
                         }
                     }
@@ -766,7 +824,8 @@ impl Tracker {
         // so `active.held` advances to SETTLED and triggers a Survey vote, while
         // keeping `phase = Acquiring { hops: 0 }` and `smoothed_hz = None` when
         // `suppress_lock` is true.
-        if cand.hops >= 3 && (!suppress_lock || cand.slot.is_none()) {
+        let acq_hold = self.acq_hold_hops();
+        if cand.hops >= acq_hold && (!suppress_lock || cand.slot.is_none()) {
             if let Some(target) = self.manual_string {
                 if cand.slot.is_some_and(|s| s != target) {
                     let rejected = Pluck {
@@ -809,7 +868,7 @@ impl Tracker {
             return Self::outcome(promoted, out_hz, acquired);
         }
         self.miss_streak = self.miss_streak.saturating_add(1);
-        if retire_chaotic && self.miss_streak >= 3 && cand.hops == 1 {
+        if retire_chaotic && self.miss_streak >= acq_hold && cand.hops == 1 {
             // Retire chaotic immortal `active` in `AutoTuner` (where `Survey`
             // tickets live) only when the challenger is not building a coherent
             // 2-hop run (`cand.hops == 1`). Plain `Tracker::process` passes
@@ -837,7 +896,7 @@ impl Tracker {
             self.miss_streak = 0;
             return Self::outcome(replaced, None, false);
         }
-        cand.hops = cand.hops.min(2);
+        cand.hops = cand.hops.min(acq_hold.saturating_sub(1));
         self.challenger = Some(cand);
         // Live lock identity (`id`, `slot`, `hz`, `smoothed_hz`, `phase`, `settlement`)
         // stays untouched on a 1..=2 hop challenger. Reset unsettled `held` and any
@@ -1134,6 +1193,32 @@ impl Tracker {
             let comb = score_harmonic_comb(peaks, f, total_salience, rise_weight);
             if comb.count == 0 {
                 return;
+            }
+            // Octave-up guard (e.g. flat 6E ~78 Hz whose dominant H2 = 156 Hz sits > +75c
+            // above S4 D3): when `f` matches an upper target at large detune and `0.5 * f`
+            // matches a lower open target within ±200c with corroborated fundamental +
+            // odd 3rd partial energy (or agreeing MPM seed), reject the 2x fundamental.
+            let half = 0.5 * f;
+            if distance > 75.0 && comb.h1_amp > 0.0 {
+                let matches_lower = targets.iter().enumerate().any(|(j, &t)| {
+                    j != index
+                        && t < targets[index] * 0.85
+                        && (half / t).log2().abs() * 1200.0 <= 200.0
+                });
+                if matches_lower {
+                    let mpm_agrees = mpm_seed.is_some_and(|m| (m / half - 1.0).abs() <= 0.035);
+                    let half_tol = (0.04 * half).max(0.45 * df);
+                    let h3_half_tol = (0.04 * (1.5 * f)).max(0.45 * df);
+                    let has_half_h1 = peaks.iter().any(|q| {
+                        (q.hz - half).abs() <= half_tol && q.amp >= 0.020 * comb.h1_amp
+                    });
+                    let has_half_h3 = peaks.iter().any(|q| {
+                        (q.hz - 1.5 * f).abs() <= h3_half_tol && q.amp >= 0.020 * comb.h1_amp
+                    });
+                    if mpm_agrees || (has_half_h1 && has_half_h3) {
+                        return;
+                    }
+                }
             }
             // Reject spurious subharmonic steals where 3*f (H3) dominates H1 and H2
             // (e.g. soft sympathetic E2 full@-24dB or missing-fund E2@-12..-24dB beneath
@@ -2319,5 +2404,105 @@ mod tests {
             }
         }
         assert_eq!(locked3, Some(4), "expected pure 2B to lock S2 (4), got {locked3:?}");
+    }
+
+    #[test]
+    fn octave_up_guard_prefers_flat_6e_over_sharp_d3_but_keeps_true_sharp_d3() {
+        let targets = tuning::frequencies(tuning::GUITAR, 440.0);
+        let df = 48_000.0 / 4096.0;
+        let sinc = |x: f64| {
+            if x.abs() < 1e-12 {
+                1.0
+            } else {
+                let px = std::f64::consts::PI * x;
+                px.sin() / px
+            }
+        };
+        let make_psd = |hs: &[(f64, f64)]| {
+            let mut psd = [1e-7; BINS + 1];
+            for &(freq, db) in hs {
+                let amp = 10.0_f64.powf(db / 20.0);
+                let center = freq / df;
+                let lo = (center.floor() as isize - 6).max(0) as usize;
+                let hi = (center.ceil() as usize + 6).min(BINS);
+                for (k, bin) in psd.iter_mut().enumerate().take(hi + 1).skip(lo) {
+                    let d = k as f64 - center;
+                    let w = 0.5 * sinc(d) + 0.25 * sinc(d - 1.0) + 0.25 * sinc(d + 1.0);
+                    *bin += (amp * w).powi(2);
+                }
+            }
+            psd
+        };
+        // ce82-like flat 6E (78.4 Hz): dominant H2=156.8 Hz (+115c of D3), weak H1=-26 dB, H3=-25 dB.
+        let flat_6e = make_psd(&[
+            (78.4, -26.0),
+            (156.8, 0.0),
+            (235.2, -25.0),
+            (313.6, -30.0),
+        ]);
+        let mut tracker = Tracker::new(0.0012);
+        let mut locked = None;
+        for _ in 0..8 {
+            let h = Hop {
+                power: &flat_6e,
+                bin_hz: df,
+                rms: 0.10,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 3.0,
+                noise_gate_rms: 0.0018,
+            };
+            if let Decision::Locked { index, hz, .. } = tracker.process(h, |_| false) {
+                locked = Some((index, hz));
+            }
+        }
+        assert_eq!(locked.map(|(i, _)| i), Some(0), "expected S6 (0), got {locked:?}");
+
+        // Genuine D3 tuned +115c (156.8 Hz) has NO 78.4 Hz or 235.2 Hz sub-series -> stays S4 (2).
+        let true_d3 = make_psd(&[(156.8, 0.0), (313.6, -8.0), (470.4, -14.0)]);
+        let mut tracker2 = Tracker::new(0.0012);
+        let mut locked2 = None;
+        for _ in 0..8 {
+            let h = Hop {
+                power: &true_d3,
+                bin_hz: df,
+                rms: 0.10,
+                targets_hz: targets,
+                manual: None,
+                tolerance_cents: 3.0,
+                noise_gate_rms: 0.0018,
+            };
+            if let Decision::Locked { index, hz, .. } = tracker2.process(h, |_| false) {
+                locked2 = Some((index, hz));
+            }
+        }
+        assert_eq!(locked2.map(|(i, _)| i), Some(2), "expected true sharp D3 (2), got {locked2:?}");
+    }
+
+    #[test]
+    fn hop_scaling_adapts_hold_and_noise_hysteresis_at_10ms_vs_20ms() {
+        let mut t10 = Tracker::new(0.0012);
+        t10.set_hop_dt_us(10_000);
+        assert_eq!(t10.acq_hold_hops(), 6);
+        assert_eq!(t10.extreme_detune_hold_hops(), 6);
+        assert_eq!(t10.settled_hops(), 20);
+        for i in 0..11 {
+            let err = t10.gate_rms(0.01, 0.0018, None::<()>, false).unwrap_err();
+            assert_eq!(err, Decision::Identifying, "10ms hop {i} (<120ms) flashed Noise");
+        }
+        assert_eq!(
+            t10.gate_rms(0.01, 0.0018, None::<()>, false).unwrap_err(),
+            Decision::Noise
+        );
+
+        let mut t20 = Tracker::new(0.0012);
+        t20.set_hop_dt_us(20_000);
+        assert_eq!(t20.acq_hold_hops(), 3);
+        assert_eq!(t20.extreme_detune_hold_hops(), 3);
+        assert_eq!(t20.settled_hops(), 10);
+        assert_eq!(
+            t20.gate_rms(0.01, 0.0018, None::<()>, false).unwrap_err(),
+            Decision::Noise
+        );
     }
 }
