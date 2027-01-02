@@ -143,7 +143,57 @@ pub(crate) fn spectrum_in_range_pv(
             }
         }
     }
-    answer.map(|(primary, amplitude, harmonics, score)| {
+    answer.map(|(mut primary, amplitude, mut harmonics, score)| {
+        // Missing-fundamental tie-breaker: when H1 is suppressed (e.g. phone
+        // mic HPF / small body) and H2 dominates over H3 (-18 dB), the 1st-order
+        // candidate `primary = H2` leaves `3 * (primary/2)` unexplained. Only
+        // step down one octave when `sub = primary/2` explains virtually all
+        // audible peaks and matches a genuine odd 3rd partial.
+        let sub = primary * 0.5;
+        if sub >= min_hz {
+            let mut primary_amp = 0.0_f64;
+            let mut total_amp = 0.0_f64;
+            let mut unexplained_sub = 0.0_f64;
+            let mut explained_sub = 0.0_f64;
+            let mut has_h3 = false;
+            let mut sub_matched = 0_u8;
+            let mut sub_consensus = HarmonicConsensus::new();
+            for &(hz, amp) in peaks {
+                total_amp += amp;
+                if (hz - primary).abs() <= (hz * 0.012).max(0.4 * bin_hz) {
+                    primary_amp = primary_amp.max(amp);
+                }
+                let h = (hz / sub).round();
+                if (1.0..=10.0).contains(&h)
+                    && (hz - h * sub).abs() <= (hz * 0.012).max(0.4 * bin_hz)
+                {
+                    sub_matched += 1;
+                    explained_sub += amp;
+                    let w = amp * h.min(4.0 / h);
+                    sub_consensus.push(h as usize, hz / h, w);
+                    if (h - 3.0).abs() < 0.5 {
+                        has_h3 = true;
+                    }
+                } else {
+                    unexplained_sub += amp;
+                }
+            }
+            let h3_amp = peaks
+                .iter()
+                .filter(|&&(hz, _)| (hz - 3.0 * sub).abs() <= (hz * 0.012).max(0.4 * bin_hz))
+                .map(|&(_, amp)| amp)
+                .fold(0.0_f64, f64::max);
+            if has_h3
+                && primary_amp > 0.0
+                && h3_amp >= 0.04 * primary_amp
+                && unexplained_sub <= 0.05 * total_amp
+                && explained_sub > primary_amp
+                && sub_matched >= 2
+            {
+                primary = sub_consensus.resolve();
+                harmonics = sub_matched;
+            }
+        }
         let mut comb_peaks = [SpectralPeak::default(); 24];
         let mut total_sal = 0.0;
         for (dst, &(hz, amp)) in comb_peaks.iter_mut().zip(peaks.iter()) {

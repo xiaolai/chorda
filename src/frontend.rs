@@ -26,10 +26,10 @@ pub const HOP_SEC: f64 = 0.010;
 pub const HOP_DT_US: u64 = 10_000;
 
 const NOTCH_Q: f64 = 25.0;
-const NOTCH_SKIP_HZ: f64 = 4.0;
+const NOTCH_SKIP_HZ: f64 = 4.5;
 const PV_TRANSIENT_MIN_RATIO: f64 = 0.5;
 const PV_TRANSIENT_MAX_RATIO: f64 = 2.0;
-const MPM_MIN_HZ: f64 = 24.0;
+const MPM_MIN_HZ: f64 = 22.5;
 const MPM_MAX_HZ: f64 = 180.0;
 const MPM_KEY_RATIO: f64 = 0.90;
 
@@ -492,17 +492,41 @@ impl PcmFrontend {
     }
 
     /// Updates adaptive 50/60 Hz notch skipping from the active target frequencies
-    /// (skips whenever any target lies within `±4 Hz` of 50 or 60 Hz) and enables
-    /// the fixed `2×`-pad Bass FFT when any target sits below `65 Hz`.
+    /// (skips whenever `t`, `2*t`, or `3*t` lies within `±4.5 Hz` of 50 or 60 Hz) and
+    /// enables the fixed `2×`-pad Bass FFT when any target sits below `65 Hz`.
     pub fn set_targets(&mut self, targets_hz: &[f64]) {
-        let skip_50 = targets_hz
-            .iter()
-            .any(|&t| t.is_finite() && (t - 50.0).abs() <= NOTCH_SKIP_HZ);
-        let skip_60 = targets_hz
-            .iter()
-            .any(|&t| t.is_finite() && (t - 60.0).abs() <= NOTCH_SKIP_HZ);
+        self.set_targets_with_capo_range(targets_hz, 0);
+    }
+
+    /// Variant of [`Self::set_targets`] for auto-capo scanning: checks `t * 2^(k/12)`
+    /// (along with `2×` and `3×` harmonics) across every capo fret `k = 0..=max_capo`.
+    pub fn set_targets_with_capo_range(&mut self, base_targets_hz: &[f64], max_capo: u8) {
+        let mut skip_50 = false;
+        let mut skip_60 = false;
+        let mut need_bass = false;
+        let capo_hi = max_capo.min(12);
+        for &t in base_targets_hz {
+            if !t.is_finite() || t <= 0.0 {
+                continue;
+            }
+            if t < 65.0 {
+                need_bass = true;
+            }
+            for k in 0..=capo_hi {
+                let f = t * 2.0_f64.powf(f64::from(k) / 12.0);
+                for h in 1..=3 {
+                    let fh = f * f64::from(h);
+                    if (fh - 50.0).abs() <= NOTCH_SKIP_HZ {
+                        skip_50 = true;
+                    }
+                    if (fh - 60.0).abs() <= NOTCH_SKIP_HZ {
+                        skip_60 = true;
+                    }
+                }
+            }
+        }
         self.set_notch_skip(skip_50, skip_60);
-        if targets_hz.iter().any(|&t| t.is_finite() && t > 0.0 && t < 65.0) {
+        if need_bass {
             self.set_use_bass_band(true);
         }
     }
@@ -902,12 +926,23 @@ mod tests {
         fe.push_samples(&hum, |f| last_rms = f.rms);
         assert!(last_rms < 0.005, "expected 60 Hz notch suppression, got rms={last_rms}");
 
-        // Baritone B1 = 61.74 Hz sits within ±4 Hz of 60 Hz -> 60 Hz notch skipped.
+        // Baritone B1 = 61.74 Hz sits within ±4.5 Hz of 60 Hz -> 60 Hz notch skipped.
         fe.set_targets(&[61.735_413, 82.406_889]);
         assert_eq!(fe.notch_active(), (true, false));
         let mut b1_rms = 0.0;
         fe.push_samples(&hum, |f| b1_rms = f.rms);
         assert!(b1_rms > 0.10, "expected 60 Hz notch skipped near B1, got rms={b1_rms}");
+
+        // Bass B0 = 30.87 Hz has H2 = 61.74 Hz within ±4.5 Hz of 60 Hz -> 60 Hz notch skipped.
+        let mut fe_b0 = PcmFrontend::new(48_000.0);
+        fe_b0.set_targets(&[30.867_706, 41.203_445, 55.0]);
+        assert_eq!(fe_b0.notch_active(), (true, false));
+
+        // Bass E1 = 41.20 Hz (capo 3 -> G1 = 49.00 Hz, near 50 Hz) and A1 = 55.0 Hz
+        // (capo 2 -> B1 = 61.74 Hz, near 60 Hz) skip both notches across capo 0..=12.
+        let mut fe_capo = PcmFrontend::new(48_000.0);
+        fe_capo.set_targets_with_capo_range(&[41.203_445, 55.0, 73.416_192, 97.998_859], 12);
+        assert_eq!(fe_capo.notch_active(), (false, false));
     }
 
     #[test]

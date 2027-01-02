@@ -5,7 +5,7 @@
 /// Minimum plausible guitar-string inharmonicity coefficient `B`.
 pub const B_MIN: f64 = 0.0;
 /// Maximum plausible guitar-string inharmonicity coefficient `B`.
-pub const B_MAX: f64 = 0.0004;
+pub const B_MAX: f64 = 0.0006;
 /// Exponential moving average smoothing factor for wire stiffness `B`.
 const B_EMA_ALPHA: f64 = 0.35;
 /// Slew-limit factor applied to `stretch_factor` per hop.
@@ -60,6 +60,9 @@ pub struct CombScore {
     pub gcd: u8,
     pub has_h1: bool,
     pub has_h2: bool,
+    pub h1_amp: f64,
+    pub h2_amp: f64,
+    pub h3_amp: f64,
 }
 
 #[inline]
@@ -164,6 +167,9 @@ pub fn score_harmonic_comb(
     }
     let has_h1 = slots[0].is_some_and(|q| q.amp >= sig_floor);
     let has_h2 = slots[1].is_some_and(|q| q.amp >= sig_floor);
+    let h1_amp = slots[0].map_or(0.0, |q| q.amp);
+    let h2_amp = slots[1].map_or(0.0, |q| q.amp);
+    let h3_amp = slots[2].map_or(0.0, |q| q.amp);
 
     // A single vibrating string cannot emit non-integer sub-/inter-harmonics below 3*f0.
     // Using the same salience scale (amp + rise_weight*rise) keeps the penalty invariant
@@ -182,7 +188,7 @@ pub fn score_harmonic_comb(
         }
     }
     let completeness = 0.5 + 0.5 * (raw_salience / total_salience.max(1e-12)).min(1.0);
-    let harmonic_fit = 1.0 / (1.0 + 28.0 * (unexplained_sub_salience / raw_salience.max(1e-12)));
+    let harmonic_fit = 1.0 / (1.0 + 14.0 * (unexplained_sub_salience / raw_salience.max(1e-12)));
     CombScore {
         hz: consensus.resolve(),
         score: weighted_salience * completeness,
@@ -193,6 +199,9 @@ pub fn score_harmonic_comb(
         gcd,
         has_h1,
         has_h2,
+        h1_amp,
+        h2_amp,
+        h3_amp,
     }
 }
 

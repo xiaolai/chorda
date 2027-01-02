@@ -1135,6 +1135,15 @@ impl Tracker {
             if comb.count == 0 {
                 return;
             }
+            // Reject spurious subharmonic steals where 3*f (H3) dominates both H1 and H2
+            // by >= 16 dB (e.g. a soft sympathetic E2 ringing -24 dB beneath B3 = 3*E2),
+            // while preserving genuine weak-H1 fundamentals whose H2 is strong.
+            if comb.h3_amp > 0.0
+                && comb.h1_amp < 0.16 * comb.h3_amp
+                && comb.h2_amp < 0.16 * comb.h3_amp
+            {
+                return;
+            }
             // Only grant locked continuity when the partials actually support f directly
             // (gcd == 1) and no louder unexplained lower pitch is present (e.g. A3 = 220 Hz
             // arriving underneath a locked Ukulele A4 = 440 Hz).
@@ -1207,7 +1216,7 @@ impl Tracker {
         }
         // Fuse high-clarity MPM/NSDF fundamental as an explicit candidate seed.
         if let Some(f_mpm) = mpm_seed {
-            eval_candidate(f_mpm, false, f_mpm);
+            eval_candidate(f_mpm, true, f_mpm);
             if best.score == 0.0 && rms > 0.0 {
                 let mut index = 0;
                 let mut distance = f64::INFINITY;

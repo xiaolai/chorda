@@ -233,11 +233,7 @@ impl<const N: usize> AutoTuner<N> {
         let last = self.pitch.take();
         let ringing = self.ringing.take();
         let low_target = self.survey.base.iter().any(|&t| t < 60.0);
-        let min_hz = if !self.auto_capo && low_target {
-            23.0
-        } else {
-            24.0
-        };
+        let min_hz = 23.0;
         let very_low = self.survey.base.iter().any(|&t| t < 36.0);
         let max_order = if (!self.auto_capo && low_target) || very_low {
             10

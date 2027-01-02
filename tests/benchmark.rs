@@ -352,3 +352,164 @@ fn benchmark_hard_pluck_no_premature_green_before_settling() {
         assert_eq!(premature, 0, "sr={sr:.0} turned green while pitch > +3c");
     }
 }
+
+#[test]
+fn regression_v041_chromatic_sub_bass_23_5_hz() {
+    let sr = 48_000.0;
+    let f0 = 23.5_f64;
+    let n = (sr * 1.4) as usize;
+    let mut samples = vec![0.0_f32; n];
+    for (i, s) in samples.iter_mut().enumerate() {
+        let t = i as f64 / sr;
+        let w = std::f64::consts::TAU * f0 * t;
+        *s = (0.12 * (0.25 * w.sin() + 1.0 * (2.0 * w).sin() + 0.6 * (3.0 * w).sin() + 0.3 * (4.0 * w).sin())) as f32;
+    }
+    let mut fe = PcmFrontend::new_with_bass(sr, true);
+    let mut chrom = Chromatic::new(0.0012);
+    let mut errs = Vec::new();
+    let mut hop_i = 0usize;
+    fe.push_samples(&samples, |f| {
+        let d = chrom.process_analyzed(f, 440.0, 3.0, 0.0018, false, |_| false);
+        if hop_i >= 45 {
+            if let Decision::Locked { hz, .. } = d {
+                errs.push((1200.0 * (hz / f0).log2()).abs());
+            }
+        }
+        hop_i += 1;
+    });
+    assert!(errs.len() >= 20, "expected >= 20 locked 23.5 Hz hops, got {}", errs.len());
+    errs.sort_by(f64::total_cmp);
+    let med = errs[errs.len() / 2];
+    eprintln!("v041_23_5hz: n={} med_err={med:.3}c", errs.len());
+    assert!(med < 3.0, "23.5 Hz chromatic median error {med:.3}c >= 3.0c");
+}
+
+#[test]
+fn regression_v041_weak_h1_bass_b0_h2_notch_skipped() {
+    let sr = 48_000.0;
+    let b0 = 30.867_706_f64;
+    let bass5 = [b0, 41.203_445, 55.0, 73.416_192, 97.998_859];
+    let n = (sr * 2.0) as usize;
+    let mut samples = vec![0.0_f32; n];
+    for (i, s) in samples.iter_mut().enumerate() {
+        let t = i as f64 / sr;
+        let w = std::f64::consts::TAU * b0 * t;
+        let env = (-t / 2.2).exp();
+        *s = (0.14 * env * (0.05 * w.sin() + 1.0 * (2.0 * w).sin() + 0.7 * (3.0 * w).sin() + 0.4 * (4.0 * w).sin())) as f32;
+    }
+    let mut fe = PcmFrontend::new(sr);
+    fe.set_targets(&bass5);
+    assert_eq!(fe.notch_active(), (true, false), "60 Hz notch must be skipped for B0 H2=61.74 Hz");
+    let mut auto = AutoTuner::<5>::new_fixed(0.0012);
+    let mut errs = Vec::new();
+    let mut hop_i = 0usize;
+    fe.push_samples(&samples, |f| {
+        let d = auto.process_analyzed(f, bass5, None, 3.0, 0.0018, false, |_| false);
+        if hop_i >= 50 {
+            if let Decision::Locked { index: 0, hz, .. } = d {
+                errs.push(1200.0 * (hz / b0).log2());
+            }
+        }
+        hop_i += 1;
+    });
+    assert!(errs.len() >= 50, "expected >= 50 locked B0 hops, got {}", errs.len());
+    errs.sort_by(f64::total_cmp);
+    let spread = errs.last().unwrap() - errs.first().unwrap();
+    let med = errs[errs.len() / 2];
+    eprintln!("v041_b0_weak: n={} med={med:+.3}c spread={spread:.3}c", errs.len());
+    assert!(med.abs() < 1.5, "weak-H1 B0 med={med:+.3}c");
+    assert!(spread < 2.0, "weak-H1 B0 spread={spread:.3}c >= 2.0c");
+}
+
+#[test]
+fn regression_v041_b3_with_sympathetic_e2_minus_24db() {
+    let sr = 48_000.0;
+    let targets = tuning::frequencies(tuning::GUITAR, 440.0);
+    let e2 = targets[0];
+    let b3 = targets[4];
+    let n = (sr * 2.0) as usize;
+    let mut samples = vec![0.0_f32; n];
+    let symp_gain = 10.0_f64.powf(-24.0 / 20.0);
+    for (i, s) in samples.iter_mut().enumerate() {
+        let t = i as f64 / sr;
+        let wb = std::f64::consts::TAU * b3 * t;
+        let we = std::f64::consts::TAU * e2 * t;
+        let b3_sig = (-t / 1.4).exp() * (1.0 * wb.sin() + 0.4 * (2.0 * wb).sin() + 0.2 * (3.0 * wb).sin());
+        let e2_sig = symp_gain
+            * (-t / 3.0).exp()
+            * (1.0 * we.sin() + 1.0 * (2.0 * we).sin() + 0.6 * (3.0 * we).sin() + 0.4 * (4.0 * we).sin());
+        *s = (0.25 * (b3_sig + e2_sig)) as f32;
+    }
+    let mut fe = PcmFrontend::new(sr);
+    fe.set_targets(&targets);
+    let mut tracker = Tracker::new(0.0012);
+    let mut jumps = 0usize;
+    let mut locked = 0usize;
+    fe.push_samples(&samples, |f| {
+        if let Decision::Locked { index, hz, .. } =
+            tracker.process_analyzed(f, targets, None, 3.0, 0.0018, false, |_| false)
+        {
+            locked += 1;
+            if index != 4 || (1200.0 * (hz / b3).log2()).abs() > 25.0 {
+                jumps += 1;
+            }
+        }
+    });
+    eprintln!("v041_b3_symp_e2: locked={locked} jumps={jumps}");
+    assert!(locked >= 80, "expected >= 80 locked B3 hops, got {locked}");
+    assert_eq!(jumps, 0, "sympathetic -24 dB E2 stole lock from B3 ({jumps} jumps)");
+}
+
+#[test]
+fn regression_v041_missing_fund_e2_never_locks_e3() {
+    let sr = 48_000.0;
+    let e2 = 82.406_889_f64;
+    let targets = [46.249_303, 61.735_413, e2, 110.0, 146.832_384, 195.997_718, 246.941_651, 329.627_557];
+    let partials = [
+        (1.0, 0.010, 2.2),
+        (2.0, 1.0, 2.2),
+        (3.0, 0.1259, 1.9),
+        (4.0, 0.080, 1.6),
+        (5.0, 0.020, 1.3),
+        (6.0, 0.030, 1.1),
+        (7.0, 0.015, 0.9),
+        (8.0, 0.010, 0.8),
+    ];
+    let n = (sr * 1.5) as usize;
+    let mut samples = vec![0.0_f32; n];
+    for (i, s) in samples.iter_mut().enumerate() {
+        let t = i as f64 / sr;
+        let atk = (t / 0.006).min(1.0);
+        let mut acc = 0.0;
+        for &(h, amp, tau) in &partials {
+            acc += amp * (-t / tau).exp() * (std::f64::consts::TAU * e2 * h * t).sin();
+        }
+        *s = (0.20 * atk * acc) as f32;
+    }
+    let mut fe = PcmFrontend::new(sr);
+    fe.set_targets(&targets);
+    let mut auto = AutoTuner::<8>::new_fixed(0.0012);
+    let mut e3_locks = 0usize;
+    let mut e2_locks = 0usize;
+    fe.push_samples(&samples, |f| {
+        let d = auto.process(chorda::Hop {
+            power: &f.bass_power,
+            bin_hz: f.bass_bin_hz,
+            rms: f.rms,
+            targets_hz: targets,
+            manual: None,
+            tolerance_cents: 3.0,
+            noise_gate_rms: 0.0018,
+        }, |_| false);
+        if let Decision::Locked { index, hz, .. } = d {
+            if index == 2 && (1200.0 * (hz / e2).log2()).abs() < 15.0 {
+                e2_locks += 1;
+            } else {
+                e3_locks += 1;
+            }
+        }
+    });
+    eprintln!("v041_missing_fund_e2: e2={e2_locks} wrong={e3_locks}");
+    assert!(e2_locks >= 60, "expected >= 60 locked E2 hops, got {e2_locks}");
+    assert_eq!(e3_locks, 0, "missing-fundamental E2 locked on wrong pitch ({e3_locks} hops)");
+}

@@ -142,7 +142,7 @@ impl Chromatic {
         // Direct time-domain MPM/NSDF below 100 Hz when clarity >= 0.88.
         let mpm_direct = frame
             .mpm_hz
-            .filter(|&hz| frame.mpm_clarity >= MPM_MIN_CLARITY && (24.0..100.0).contains(&hz));
+            .filter(|&hz| frame.mpm_clarity >= MPM_MIN_CLARITY && (MIN_HZ..100.0).contains(&hz));
         if let Some(mpm_hz) = mpm_direct {
             let harmonics = spec.as_ref().map_or(1, |s| s.harmonics);
             let score = spec.as_ref().map_or(frame.rms * std::f64::consts::SQRT_2, |s| s.score);
