@@ -108,7 +108,7 @@ fn benchmark_accuracy_b0_to_e5_pure_and_harmonic() {
         ("E5", 659.255_114),
     ];
 
-    for sr in [44_100.0, 48_000.0] {
+    for sr in [44_100.0_f64, 48_000.0_f64] {
         let mut worst_pure = 0.0_f64;
         let mut worst_harm = 0.0_f64;
         for &(label, hz) in notes {
@@ -162,7 +162,7 @@ fn benchmark_e2_with_60hz_hum_minus_15db() {
     let e2 = 82.406_889;
     let hum_amp = 0.22 * 10.0_f64.powf(-15.0 / 20.0);
     let targets = tuning::frequencies(tuning::GUITAR, 440.0);
-    for sr in [44_100.0, 48_000.0] {
+    for sr in [44_100.0_f64, 48_000.0_f64] {
         let samples = synth_tone(
             sr,
             1.1,
@@ -192,7 +192,7 @@ fn benchmark_e2_with_60hz_hum_minus_15db() {
 fn benchmark_step_response_2c_and_15c_with_zero_false_chimes() {
     let targets = tuning::frequencies(tuning::GUITAR, 440.0);
     let a2 = targets[1];
-    for sr in [44_100.0, 48_000.0] {
+    for sr in [44_100.0_f64, 48_000.0_f64] {
         for step_c in [2.0_f64, 15.0] {
             let t_step_s = 0.70;
             let f_b = a2 * 2.0_f64.powf(step_c / 1200.0);
@@ -256,7 +256,7 @@ fn benchmark_step_response_2c_and_15c_with_zero_false_chimes() {
 #[test]
 fn benchmark_broadband_scrape_zero_false_acq() {
     let targets = tuning::frequencies(tuning::GUITAR, 440.0);
-    for sr in [44_100.0, 48_000.0] {
+    for sr in [44_100.0_f64, 48_000.0_f64] {
         let samples = synth_broadband_scrape(sr, 2.0);
         let mut fe = PcmFrontend::new(sr);
         fe.set_targets(&targets);
@@ -297,7 +297,7 @@ fn benchmark_broadband_scrape_zero_false_acq() {
 fn benchmark_hard_pluck_no_premature_green_before_settling() {
     let targets = tuning::frequencies(tuning::GUITAR, 440.0);
     let d3 = targets[2];
-    for sr in [44_100.0, 48_000.0] {
+    for sr in [44_100.0_f64, 48_000.0_f64] {
         let samples = synth_hard_pluck(sr, d3, 12.0, 0.25, 1.5);
         let mut fe = PcmFrontend::new(sr);
         fe.set_targets(&targets);
@@ -512,4 +512,202 @@ fn regression_v041_missing_fund_e2_never_locks_e3() {
     eprintln!("v041_missing_fund_e2: e2={e2_locks} wrong={e3_locks}");
     assert!(e2_locks >= 60, "expected >= 60 locked E2 hops, got {e2_locks}");
     assert_eq!(e3_locks, 0, "missing-fundamental E2 locked on wrong pitch ({e3_locks} hops)");
+}
+
+#[test]
+fn benchmark_1e_treble_acoustic_stress() {
+    let base_targets = tuning::frequencies(tuning::GUITAR, 440.0);
+    let e4 = base_targets[5];
+    let gate = 0.0018_f32;
+
+    for sr in [44_100.0_f64, 48_000.0_f64] {
+        // 1. Quiet decay tail down to 1.1x noise_gate (sustain hysteresis stays locked, < 1.0c).
+        {
+            let dur_s = 1.6;
+            let n = (sr * dur_s).round() as usize;
+            let mut samples = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f64 / sr;
+                let amp = (0.045 * (-t / 0.50).exp()).max(f64::from(gate) * 1.1 * std::f64::consts::SQRT_2);
+                let x = amp * (TAU * e4 * t).sin() + amp * 0.28 * (TAU * 2.0 * e4 * t).sin();
+                samples.push(x as f32);
+            }
+            let mut fe = PcmFrontend::new(sr);
+            fe.set_targets(&base_targets);
+            let mut tr = Tracker::new(0.0012);
+            let mut meter = meter_10ms();
+            let mut quiet_locked = 0usize;
+            let mut quiet_errs = Vec::new();
+            let mut drops_in_quiet = 0usize;
+            let mut was_locked = false;
+            fe.push_samples(&samples, |f| {
+                let in_tail = f.rms <= f64::from(gate) * 1.8 && f.rms >= f64::from(gate) * 1.05;
+                let d = tr.process_analyzed(f, base_targets, None, 3.0, gate, false, |_| false);
+                if let Decision::Locked { index, hz, acquired, .. } = d {
+                    let c = 1200.0 * (hz / e4).log2();
+                    let _ = meter.update(MeterInput {
+                        raw_cents: c,
+                        instant_cents: c,
+                        rms: f.rms,
+                        tolerance_cents: 3.0,
+                        noise_gate_rms: gate,
+                        confidence: tr.measurement.map_or(0.0, |m| m.confidence),
+                        harmonic_fit: tr.measurement.map_or(0.0, |m| m.harmonic_fit),
+                        string_index: Some(index),
+                        string_count: 6,
+                        chromatic_midi: None,
+                        acquired,
+                    });
+                    assert_eq!(index, 5, "1E decay sr={sr}: mis-locked onto string {index}");
+                    if in_tail {
+                        quiet_locked += 1;
+                        quiet_errs.push(c.abs());
+                    }
+                    was_locked = true;
+                } else if in_tail && was_locked {
+                    drops_in_quiet += 1;
+                }
+            });
+            let tail_rmse = rmse(&quiet_errs);
+            eprintln!("1E quiet_tail sr={sr}: locked={quiet_locked} drops={drops_in_quiet} rmse={tail_rmse:.4}c");
+            assert!(quiet_locked >= 15, "1E quiet_tail sr={sr}: locked={quiet_locked} < 15");
+            assert_eq!(drops_in_quiet, 0, "1E quiet_tail sr={sr}: premature dropouts={drops_in_quiet}");
+            assert!(tail_rmse < 1.0, "1E quiet_tail sr={sr}: rmse={tail_rmse:.4}c >= 1.0c");
+        }
+
+        // 2. Fast pick attack (+10c -> 0c) + decay: zero premature green before settling.
+        {
+            let samples = synth_hard_pluck(sr, e4, 10.0, 0.16, 1.2);
+            let mut fe = PcmFrontend::new(sr);
+            fe.set_targets(&base_targets);
+            let mut tr = Tracker::new(0.0012);
+            let mut meter = meter_10ms();
+            let mut hop_idx = 0usize;
+            let mut premature = 0usize;
+            let mut green_seen = false;
+            fe.push_samples(&samples, |f| {
+                let t_ms = hop_idx as f64 * (HOP_DT_US as f64 / 1000.0);
+                hop_idx += 1;
+                meter.tick_hop();
+                if let Decision::Locked { index, hz, acquired, .. } =
+                    tr.process_analyzed(f, base_targets, None, 3.0, gate, false, |_| false)
+                {
+                    let c = 1200.0 * (hz / e4).log2();
+                    let r = meter.update(MeterInput {
+                        raw_cents: c,
+                        instant_cents: c,
+                        rms: f.rms,
+                        tolerance_cents: 3.0,
+                        noise_gate_rms: gate,
+                        confidence: tr.measurement.map_or(0.0, |m| m.confidence),
+                        harmonic_fit: tr.measurement.map_or(0.0, |m| m.harmonic_fit),
+                        string_index: Some(index),
+                        string_count: 6,
+                        chromatic_midi: None,
+                        acquired,
+                    });
+                    if r.in_tune_confirmed {
+                        green_seen = true;
+                        let true_c = 10.0 * (-(t_ms / 1000.0) / 0.16).exp();
+                        if true_c > 3.6 {
+                            premature += 1;
+                        }
+                    }
+                }
+            });
+            assert!(green_seen, "1E attack sr={sr}: never confirmed green after settling");
+            assert_eq!(premature, 0, "1E attack sr={sr}: premature green hops={premature}");
+        }
+
+        // 3. Capo 1..=5 (F4..A4 = 349.23..440.00 Hz).
+        for capo in 1..=5u8 {
+            let scale = 2.0_f64.powf(f64::from(capo) / 12.0);
+            let shifted: [f64; 6] = core::array::from_fn(|i| base_targets[i] * scale);
+            let target_1e = shifted[5];
+            let samples = synth_tone(sr, 0.8, &[(target_1e, 0.18), (target_1e * 2.0, 0.08)]);
+            let mut fe = PcmFrontend::new(sr);
+            fe.set_targets(&shifted);
+            let mut tr = Tracker::new(0.0012);
+            let mut errs = Vec::new();
+            let mut wrong = 0usize;
+            fe.push_samples(&samples, |f| {
+                if let Decision::Locked { index, hz, .. } =
+                    tr.process_analyzed(f, shifted, None, 3.0, gate, false, |_| false)
+                {
+                    if index == 5 {
+                        errs.push(1200.0 * (hz / target_1e).log2());
+                    } else {
+                        wrong += 1;
+                    }
+                }
+            });
+            let e = rmse(&errs);
+            assert!(errs.len() >= 40, "1E capo={capo} sr={sr}: too few locks {}", errs.len());
+            assert_eq!(wrong, 0, "1E capo={capo} sr={sr}: wrong string locks {wrong}");
+            assert!(e < 0.5, "1E capo={capo} sr={sr}: rmse={e:.4}c >= 0.5c");
+        }
+
+        // 4. Extreme detune (-150c and +150c), zero wrong-string or octave error.
+        for detune in [-150.0_f64, 150.0_f64] {
+            let f_1e = e4 * 2.0_f64.powf(detune / 1200.0);
+            let samples = synth_tone(sr, 0.9, &[(f_1e, 0.18), (f_1e * 2.0, 0.09)]);
+            let mut fe = PcmFrontend::new(sr);
+            fe.set_targets(&base_targets);
+            let mut tr = Tracker::new(0.0012);
+            let mut errs = Vec::new();
+            let mut wrong = 0usize;
+            fe.push_samples(&samples, |f| {
+                if let Decision::Locked { index, hz, .. } =
+                    tr.process_analyzed(f, base_targets, None, 3.0, gate, false, |_| false)
+                {
+                    if index == 5 {
+                        errs.push(1200.0 * (hz / f_1e).log2());
+                    } else {
+                        wrong += 1;
+                    }
+                }
+            });
+            let e = rmse(&errs);
+            assert!(errs.len() >= 40, "1E detune={detune} sr={sr}: too few locks {}", errs.len());
+            assert_eq!(wrong, 0, "1E detune={detune} sr={sr}: wrong locks {wrong}");
+            assert!(e < 1.0, "1E detune={detune} sr={sr}: rmse={e:.4}c >= 1.0c");
+        }
+
+        // 5. 1E plucked over ringing 6E (E2) / 5A (A2) sympathetic bleed.
+        {
+            let e2 = base_targets[0];
+            let a2 = base_targets[1];
+            let samples = synth_tone(
+                sr,
+                0.9,
+                &[
+                    (e4, 0.16),
+                    (e4 * 2.0, 0.07),
+                    (e2, 0.015),
+                    (e2 * 4.0, 0.010),
+                    (a2, 0.012),
+                ],
+            );
+            let mut fe = PcmFrontend::new(sr);
+            fe.set_targets(&base_targets);
+            let mut tr = Tracker::new(0.0012);
+            let mut errs = Vec::new();
+            let mut wrong = 0usize;
+            fe.push_samples(&samples, |f| {
+                if let Decision::Locked { index, hz, .. } =
+                    tr.process_analyzed(f, base_targets, None, 3.0, gate, false, |_| false)
+                {
+                    if index == 5 {
+                        errs.push(1200.0 * (hz / e4).log2());
+                    } else {
+                        wrong += 1;
+                    }
+                }
+            });
+            let e = rmse(&errs);
+            assert!(errs.len() >= 40, "1E bleed sr={sr}: too few locks {}", errs.len());
+            assert_eq!(wrong, 0, "1E bleed sr={sr}: mis-locked onto bass bleed ({wrong} hops)");
+            assert!(e < 1.0, "1E bleed sr={sr}: rmse={e:.4}c >= 1.0c");
+        }
+    }
 }

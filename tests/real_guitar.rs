@@ -56,6 +56,7 @@ struct HopRecord {
     rms: f64,
     state: &'static str,
     string_num: Option<usize>,
+    detected_hz: f64,
     raw_cents: f64,
     instant_cents: f64,
     display_cents: f64,
@@ -115,6 +116,7 @@ fn replay_recording(
                 rms: frame.rms,
                 state: "silent",
                 string_num: None,
+                detected_hz: 0.0,
                 raw_cents: 0.0,
                 instant_cents: 0.0,
                 display_cents: 0.0,
@@ -187,6 +189,7 @@ fn replay_recording(
                     rms: frame.rms,
                     state: "locked",
                     string_num: Some(6 - index),
+                    detected_hz: adj_hz,
                     raw_cents: cents,
                     instant_cents,
                     display_cents: m.display_cents,
@@ -208,6 +211,7 @@ fn replay_recording(
                         rms: frame.rms,
                         state: "locked",
                         string_num: held_idx.map(|i| 6 - i),
+                        detected_hz: 0.0,
                         raw_cents: 0.0,
                         instant_cents: 0.0,
                         display_cents: m.display_cents,
@@ -230,6 +234,7 @@ fn replay_recording(
                         rms: frame.rms,
                         state: "identifying",
                         string_num: None,
+                        detected_hz: 0.0,
                         raw_cents: 0.0,
                         instant_cents: 0.0,
                         display_cents: 0.0,
@@ -255,6 +260,7 @@ fn replay_recording(
                     rms: frame.rms,
                     state: "noise",
                     string_num: None,
+                    detected_hz: 0.0,
                     raw_cents: 0.0,
                     instant_cents: 0.0,
                     display_cents: 0.0,
@@ -283,6 +289,7 @@ fn replay_recording(
                         "inactive"
                     },
                     string_num: None,
+                    detected_hz: 0.0,
                     raw_cents: 0.0,
                     instant_cents: 0.0,
                     display_cents: 0.0,
@@ -315,6 +322,13 @@ struct Metrics {
     max_same_jump: f64,
     max_jump_at: (f64, usize, f64, f64),
     s6_flat_wrong_string: usize,
+    s1_locked_hops: usize,
+    s1_bad_conf: usize,
+    s1_frz_unconf: usize,
+    s1_max_jump: f64,
+    s1_wrong_octave: usize,
+    s1_chimes: usize,
+    s1_chime_ok: bool,
     bad_conf: usize,
     frz_unconf: usize,
     muted: usize,
@@ -411,6 +425,22 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
                     m.bad_conf += 1;
                 }
             }
+            if h.string_num == Some(1) {
+                m.s1_locked_hops += 1;
+                if h.in_tune_confirmed && h.display_cents.abs() > tol + 0.61 {
+                    m.s1_bad_conf += 1;
+                }
+                if h.decay_frozen && !h.in_tune_confirmed {
+                    m.s1_frz_unconf += 1;
+                }
+                if !h.held_from_id && !(220.0..=480.0).contains(&h.detected_hz) {
+                    m.s1_wrong_octave += 1;
+                }
+                if h.chime_triggered {
+                    m.s1_chimes += 1;
+                    m.s1_chime_ok = true;
+                }
+            }
             spreads.push(h.spread_cents);
             if prev_str == h.string_num && !h.decay_frozen {
                 if let Some(pd) = prev_disp {
@@ -424,6 +454,13 @@ fn summarize(hops: &[HopRecord], tol: f64, name: &str) -> Metrics {
                             pd,
                             h.display_cents,
                         );
+                    }
+                    if h.string_num == Some(1)
+                        && !rising_onset
+                        && !h.held_from_id
+                        && d.abs() > m.s1_max_jump
+                    {
+                        m.s1_max_jump = d.abs();
                     }
                     deltas.push(d.abs());
                     if d.abs() >= 0.15 {
@@ -544,7 +581,7 @@ fn real_guitar_corpus_invariants() {
                 0.0
             };
             eprintln!(
-                "real_guitar {name} tol={tol}: conf={} frozen={} same_drops={} noise={} chimes={} tm_reg={} pegged={:.1}% s6_wrong={} max_jump={:.2}c@{:.2}s(S{} {:.1}->{:.1}) bad={} frz_unconf={} muted={} acq={} scrape={:.1}% (either_low={}/{}, {:.1}%) | d_p50={:.3} d_p95={:.3} d_p99={:.3} raw_p95={:.3} raw_p99={:.3} rev={} rev_unc={} sp_p50={:.2} sp_p95={:.2}",
+                "real_guitar {name} tol={tol}: conf={} frozen={} same_drops={} noise={} chimes={} tm_reg={} pegged={:.1}% s6_wrong={} max_jump={:.2}c@{:.2}s(S{} {:.1}->{:.1}) s1=(hops={} bad={} frz_u={} oct={} jump={:.2}c chime={} ok={}) bad={} frz_unconf={} muted={} acq={} scrape={:.1}% (either_low={}/{}, {:.1}%) | d_p50={:.3} d_p95={:.3} d_p99={:.3} raw_p95={:.3} raw_p99={:.3} rev={} rev_unc={} sp_p50={:.2} sp_p95={:.2}",
                 m.conf,
                 m.frozen,
                 m.same_drops,
@@ -558,6 +595,13 @@ fn real_guitar_corpus_invariants() {
                 m.max_jump_at.1,
                 m.max_jump_at.2,
                 m.max_jump_at.3,
+                m.s1_locked_hops,
+                m.s1_bad_conf,
+                m.s1_frz_unconf,
+                m.s1_wrong_octave,
+                m.s1_max_jump,
+                m.s1_chimes,
+                m.s1_chime_ok,
                 m.bad_conf,
                 m.frz_unconf,
                 m.muted,
@@ -627,6 +671,43 @@ fn real_guitar_corpus_invariants() {
                 );
             }
             if name == "ce82" || name == "336b" || name == "20a5" {
+                let min_s1_hops = match name {
+                    "ce82" => 500,
+                    "336b" => 1000,
+                    "20a5" => 150,
+                    _ => 0,
+                };
+                assert!(
+                    m.s1_locked_hops >= min_s1_hops,
+                    "{name} tol={tol}: s1_locked_hops={} < {min_s1_hops}",
+                    m.s1_locked_hops
+                );
+                assert_eq!(
+                    m.s1_bad_conf, 0,
+                    "{name} tol={tol}: s1_bad_conf={}",
+                    m.s1_bad_conf
+                );
+                assert_eq!(
+                    m.s1_frz_unconf, 0,
+                    "{name} tol={tol}: s1_frz_unconf={}",
+                    m.s1_frz_unconf
+                );
+                assert_eq!(
+                    m.s1_wrong_octave, 0,
+                    "{name} tol={tol}: s1_wrong_octave={}",
+                    m.s1_wrong_octave
+                );
+                assert!(
+                    m.s1_max_jump < 25.0,
+                    "{name} tol={tol}: s1_max_jump={:.2} >= 25.0",
+                    m.s1_max_jump
+                );
+                if name == "ce82" || name == "336b" {
+                    assert!(
+                        m.s1_chime_ok,
+                        "{name} tol={tol}: expected 1E (S1) chime/latch in WAV"
+                    );
+                }
                 assert_eq!(
                     m.tuned_mask_regressions, 0,
                     "{name} tol={tol}: tuned_mask_regressions={}",
