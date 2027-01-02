@@ -1135,12 +1135,13 @@ impl Tracker {
             if comb.count == 0 {
                 return;
             }
-            // Reject spurious subharmonic steals where 3*f (H3) dominates both H1 and H2
-            // by >= 16 dB (e.g. a soft sympathetic E2 ringing -24 dB beneath B3 = 3*E2),
-            // while preserving genuine weak-H1 fundamentals whose H2 is strong.
+            // Reject spurious subharmonic steals where 3*f (H3) dominates H1 and H2
+            // (e.g. soft sympathetic E2 full@-24dB or missing-fund E2@-12..-24dB beneath
+            // B3 = 3*E2, including late in B3's faster decay), while preserving genuine
+            // weak-H1 fundamentals whose H2 stays strong relative to H3.
             if comb.h3_amp > 0.0
-                && comb.h1_amp < 0.16 * comb.h3_amp
-                && comb.h2_amp < 0.16 * comb.h3_amp
+                && ((comb.h1_amp < 0.20 * comb.h3_amp && comb.h2_amp < 0.30 * comb.h3_amp)
+                    || (comb.h1_amp < 0.05 * comb.h3_amp && comb.h2_amp < 0.55 * comb.h3_amp))
             {
                 return;
             }

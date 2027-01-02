@@ -7,7 +7,7 @@ pub const B_MIN: f64 = 0.0;
 /// Maximum plausible guitar-string inharmonicity coefficient `B`.
 pub const B_MAX: f64 = 0.0006;
 /// Exponential moving average smoothing factor for wire stiffness `B`.
-const B_EMA_ALPHA: f64 = 0.35;
+const B_EMA_ALPHA: f64 = 0.15;
 /// Slew-limit factor applied to `stretch_factor` per hop.
 const STIFFNESS_SF_ALPHA: f64 = 0.15;
 /// Maximum `stretch_factor` change permitted per hop.
