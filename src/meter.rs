@@ -341,7 +341,8 @@ impl DisplayMeter {
         };
         self.prev_instant_cents = input.instant_cents;
         self.prev_instant_valid = true;
-        let instant_ramping_out = self.away_streak >= 2 || instant_step_away >= 0.8;
+        let instant_ramping_out =
+            instant_abs > (tol - 0.5).max(0.0) && (self.away_streak >= 2 || instant_step_away >= 0.8);
 
         let settled = self.push_and_check_settled(input.raw_cents, tol, dt_sec);
         let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
