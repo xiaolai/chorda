@@ -1,15 +1,13 @@
-//! Pluck-to-meter stabilization, damping, deadband detent, Schmitt-trigger
-//! confirmation hysteresis, confirmed-only late-decay hold, and tuned latch
-//! state machine. Zero heap allocation on hot paths.
+//! Pluck-to-meter stabilization using a 2-state `PitchKalman` filter,
+//! Schmitt-trigger confirmation hysteresis, confirmed-only late-decay hold,
+//! and tuned latch state machine. Zero heap allocation on hot paths.
 
-mod envelope;
+mod kalman;
 
-use envelope::PitchEnvelope;
+use kalman::PitchKalman;
 
 /// Maximum number of strings tracked by the tuned completion bitmask.
 pub const MAX_METER_STRINGS: usize = 12;
-const STABILITY_RING_CAP: usize = 8;
-const STABILITY_MIN_LEN: usize = 4;
 
 /// Tunable parameters controlling meter feel and confirmation thresholds.
 #[derive(Clone, Copy, Debug)]
@@ -19,48 +17,40 @@ pub struct MeterConfig {
     pub unlatch_hysteresis_cents: f64,
     pub unlatch_hold_us: u64,
     pub confirm_stay_hysteresis_cents: f64,
-    pub confirm_stay_max_step_cents: f64,
+    pub confirm_max_rate_cps: f64,
+    pub stay_max_rate_cps: f64,
     pub chime_cooldown_us: u64,
-    pub stability_max_slope_cps: f64,
-    pub stability_max_recent_slope_cps: f64,
-    pub stability_max_step_cps: f64,
-    pub one_euro_min_cutoff: f64,
-    pub one_euro_beta: f64,
-    pub one_euro_d_cutoff: f64,
-    pub detent_step: f64,
-    pub detent_accum_us: u64,
     pub decay_freeze_min_hold_us: u64,
     pub decay_freeze_rms_ratio: f64,
     pub decay_unfreeze_rms_ratio: f64,
     pub decay_unfreeze_cents: f64,
     pub decay_unfreeze_gate_mult: f64,
-    pub transient_id_hold_hops: u8,
+    /// Duration (in microseconds) to ride through brief pick-attack `Identifying`
+    /// gaps without dropping lock ballistics (default `80 ms`).
+    pub transient_id_hold_us: u64,
+    /// Pin `display_cents` to `0.0` (and `spread_cents` to `0.0`) while confirmed green.
+    /// Defaults to `false` for honest sub-cent readout.
+    pub pin_zero_when_confirmed: bool,
 }
 
 impl Default for MeterConfig {
     fn default() -> Self {
         Self {
             hop_dt_us: 20_000,
-            in_tune_confirm_us: 200_000,
+            in_tune_confirm_us: 140_000,
             unlatch_hysteresis_cents: 2.0,
             unlatch_hold_us: 220_000,
             confirm_stay_hysteresis_cents: 0.6,
-            confirm_stay_max_step_cents: 2.0,
+            confirm_max_rate_cps: 16.0,
+            stay_max_rate_cps: 28.0,
             chime_cooldown_us: 1_500_000,
-            stability_max_slope_cps: 16.0,
-            stability_max_recent_slope_cps: 18.0,
-            stability_max_step_cps: 65.0,
-            one_euro_min_cutoff: 0.75,
-            one_euro_beta: 0.06,
-            one_euro_d_cutoff: 1.0,
-            detent_step: 0.25,
-            detent_accum_us: 80_000,
             decay_freeze_min_hold_us: 400_000,
             decay_freeze_rms_ratio: 0.18,
             decay_unfreeze_rms_ratio: 0.45,
             decay_unfreeze_cents: 5.5,
             decay_unfreeze_gate_mult: 1.5,
-            transient_id_hold_hops: 4,
+            transient_id_hold_us: 80_000,
+            pin_zero_when_confirmed: false,
         }
     }
 }
@@ -68,14 +58,17 @@ impl Default for MeterConfig {
 /// Per-hop locked observation fed into [`DisplayMeter::update`].
 #[derive(Clone, Copy, Debug)]
 pub struct MeterInput {
-    /// Display/smoothed cents relative to target (used for One-Euro needle & frozen readout).
+    /// Optional tracker-smoothed cents relative to target (retained for compatibility).
     pub raw_cents: f64,
-    /// Unsmoothed instantaneous cents from the raw spectrum (used for settlement, peg-turn
-    /// rejection, and latch/chime accumulation so upstream tracker smoothing cannot mask ramps).
+    /// Unsmoothed instantaneous cents from the raw spectrum (fed directly into `PitchKalman`).
     pub instant_cents: f64,
     pub rms: f64,
     pub tolerance_cents: f64,
     pub noise_gate_rms: f32,
+    /// Spectral dominance confidence in `[0.0, 1.0]` used to scale Kalman `R_t`.
+    pub confidence: f32,
+    /// Harmonic-comb fit quality in `[0.0, 1.0]` used to scale Kalman `R_t`.
+    pub harmonic_fit: f32,
     pub string_index: Option<usize>,
     pub string_count: usize,
     pub chromatic_midi: Option<i32>,
@@ -95,36 +88,19 @@ pub struct MeterReading {
     pub tuned_mask: u16,
 }
 
-#[inline]
-fn smoothing_alpha(cutoff_hz: f64, dt: f64) -> f64 {
-    let tau = 1.0 / (2.0 * std::f64::consts::PI * cutoff_hz);
-    1.0 / (1.0 + tau / dt)
-}
-
 /// Stateful, zero-allocation pluck-to-meter stabilizer shared across host apps.
 #[derive(Clone, Copy, Debug)]
 pub struct DisplayMeter {
     cfg: MeterConfig,
-    cents_ring: [f64; STABILITY_RING_CAP],
-    cents_ring_len: usize,
-    cents_ring_pos: usize,
-    oe_x: f64,
-    oe_dx: f64,
-    oe_init: bool,
-    disp_oe_x: f64,
-    disp_oe_dx: f64,
-    disp_oe_init: bool,
-    envelope: PitchEnvelope,
-    detent_weight: f64,
+    kalman: PitchKalman,
     lock_peak_rms: f64,
+    prev_rms: f64,
     lock_hold_us: u64,
     decay_frozen: bool,
     frozen_cents: f64,
     frozen_display_cents: f64,
     frozen_in_tune_confirmed: bool,
     in_tune_confirmed_hold: bool,
-    last_step_abs: f64,
-    last_recent_drift_cps: f64,
     prev_instant_cents: f64,
     prev_instant_valid: bool,
     away_streak: u8,
@@ -134,7 +110,7 @@ pub struct DisplayMeter {
     tuned_mask: u16,
     active_string: Option<usize>,
     chromatic_note_midi: Option<i32>,
-    transient_id_hops: u8,
+    transient_id_elapsed_us: u64,
     last_reading: Option<MeterReading>,
     has_active_lock: bool,
 }
@@ -149,26 +125,15 @@ impl DisplayMeter {
     pub fn new(cfg: MeterConfig) -> Self {
         Self {
             cfg,
-            cents_ring: [0.0; STABILITY_RING_CAP],
-            cents_ring_len: 0,
-            cents_ring_pos: 0,
-            oe_x: 0.0,
-            oe_dx: 0.0,
-            oe_init: false,
-            disp_oe_x: 0.0,
-            disp_oe_dx: 0.0,
-            disp_oe_init: false,
-            envelope: PitchEnvelope::new(),
-            detent_weight: 0.0,
+            kalman: PitchKalman::new(),
             lock_peak_rms: 0.0,
+            prev_rms: 0.0,
             lock_hold_us: 0,
             decay_frozen: false,
             frozen_cents: 0.0,
             frozen_display_cents: 0.0,
             frozen_in_tune_confirmed: false,
             in_tune_confirmed_hold: false,
-            last_step_abs: 0.0,
-            last_recent_drift_cps: 0.0,
             prev_instant_cents: 0.0,
             prev_instant_valid: false,
             away_streak: 0,
@@ -178,10 +143,22 @@ impl DisplayMeter {
             tuned_mask: 0,
             active_string: None,
             chromatic_note_midi: None,
-            transient_id_hops: 0,
+            transient_id_elapsed_us: 0,
             last_reading: None,
             has_active_lock: false,
         }
+    }
+
+    pub fn config(&self) -> MeterConfig {
+        self.cfg
+    }
+
+    pub fn set_pin_zero_when_confirmed(&mut self, pin: bool) {
+        self.cfg.pin_zero_when_confirmed = pin;
+    }
+
+    pub fn set_hop_dt_us(&mut self, hop_dt_us: u64) {
+        self.cfg.hop_dt_us = hop_dt_us.max(1);
     }
 
     pub fn has_active_lock(&self) -> bool {
@@ -204,18 +181,20 @@ impl DisplayMeter {
         None
     }
 
-    /// Rides through brief pick-attack `Identifying` transients (`<= transient_id_hold_hops`)
+    /// Rides through brief pick-attack `Identifying` transients (`<= transient_id_hold_us`)
     /// without wiping ballistics or dropping `has_active_lock` gate hysteresis.
     pub fn on_identifying(&mut self) -> Option<MeterReading> {
-        if self.has_active_lock && self.transient_id_hops < self.cfg.transient_id_hold_hops {
+        if self.has_active_lock && self.transient_id_elapsed_us < self.cfg.transient_id_hold_us {
             if let Some(mut held) = self.last_reading {
-                self.transient_id_hops = self.transient_id_hops.saturating_add(1);
+                self.transient_id_elapsed_us = self
+                    .transient_id_elapsed_us
+                    .saturating_add(self.cfg.hop_dt_us);
                 let keep_green = self.decay_frozen && self.frozen_in_tune_confirmed;
                 held.chime_triggered = false;
                 held.settled = self.decay_frozen;
                 held.in_tune_confirmed = keep_green;
                 held.in_tune_progress = if keep_green { 1.0 } else { 0.0 };
-                if keep_green {
+                if keep_green && (self.decay_frozen || self.cfg.pin_zero_when_confirmed) {
                     held.spread_cents = 0.0;
                 }
                 held.tuned_mask = self.tuned_mask;
@@ -248,25 +227,14 @@ impl DisplayMeter {
     }
 
     pub fn reset_ballistics(&mut self, peak_rms: f64) {
-        self.cents_ring = [0.0; STABILITY_RING_CAP];
-        self.cents_ring_len = 0;
-        self.cents_ring_pos = 0;
-        self.oe_x = 0.0;
-        self.oe_dx = 0.0;
-        self.oe_init = false;
-        self.disp_oe_x = 0.0;
-        self.disp_oe_dx = 0.0;
-        self.disp_oe_init = false;
-        self.envelope.reset();
-        self.detent_weight = 0.0;
+        self.kalman.reset();
         self.lock_peak_rms = peak_rms;
+        self.prev_rms = peak_rms;
         self.decay_frozen = false;
         self.frozen_cents = 0.0;
         self.frozen_display_cents = 0.0;
         self.frozen_in_tune_confirmed = false;
         self.in_tune_confirmed_hold = false;
-        self.last_step_abs = 0.0;
-        self.last_recent_drift_cps = 0.0;
         self.prev_instant_cents = 0.0;
         self.prev_instant_valid = false;
         self.away_streak = 0;
@@ -279,7 +247,7 @@ impl DisplayMeter {
         self.out_of_tune_accum_us = 0;
         self.active_string = None;
         self.chromatic_note_midi = None;
-        self.transient_id_hops = 0;
+        self.transient_id_elapsed_us = 0;
         self.last_reading = None;
         self.has_active_lock = false;
         self.reset_ballistics(0.0);
@@ -315,16 +283,21 @@ impl DisplayMeter {
             .is_some_and(|i| i < MAX_METER_STRINGS && (self.tuned_mask & (1_u16 << i)) != 0);
         let confirmed = settled
             && (eff_c.abs() <= tolerance_cents
-                || (is_latched && eff_c.abs() <= tolerance_cents + self.cfg.unlatch_hysteresis_cents));
+                || (is_latched
+                    && eff_c.abs() <= tolerance_cents + self.cfg.unlatch_hysteresis_cents));
         self.in_tune_confirmed_hold = confirmed;
         let display_cents = if self.decay_frozen {
             self.frozen_in_tune_confirmed = confirmed;
-            if !confirmed {
-                self.frozen_display_cents = self.frozen_cents;
-            }
+            self.frozen_display_cents = if confirmed && self.cfg.pin_zero_when_confirmed {
+                0.0
+            } else {
+                self.frozen_cents
+            };
             self.frozen_display_cents
+        } else if confirmed && self.cfg.pin_zero_when_confirmed {
+            0.0
         } else {
-            self.oe_x
+            self.kalman.cents()
         };
         (dir, display_cents, confirmed)
     }
@@ -335,12 +308,28 @@ impl DisplayMeter {
         let tol = input.tolerance_cents;
 
         if input.acquired {
-            self.lock_hold_us = 0;
-            self.in_tune_accum_us = 0;
-            self.out_of_tune_accum_us = 0;
-            self.active_string = input.string_index;
-            self.chromatic_note_midi = input.chromatic_midi;
-            self.reset_ballistics(input.rms);
+            let same_string = self.has_active_lock
+                && if input.chromatic_midi.is_some() {
+                    self.chromatic_note_midi == input.chromatic_midi
+                } else {
+                    self.active_string.is_some() && self.active_string == input.string_index
+                };
+            let falling_rms = self.has_active_lock && input.rms <= self.prev_rms * 1.35;
+            if same_string && falling_rms && !self.decay_frozen {
+                // Micro-reacquisition on the same decaying string: inflate variance instead
+                // of wiping the Kalman velocity/position estimate or dwell history completely.
+                self.kalman.inflate_covariance(9.0);
+                self.in_tune_accum_us = self
+                    .in_tune_accum_us
+                    .saturating_sub(self.cfg.hop_dt_us.saturating_mul(2));
+            } else {
+                self.lock_hold_us = 0;
+                self.in_tune_accum_us = 0;
+                self.out_of_tune_accum_us = 0;
+                self.active_string = input.string_index;
+                self.chromatic_note_midi = input.chromatic_midi;
+                self.reset_ballistics(input.rms);
+            }
         } else if input.chromatic_midi.is_some() {
             if self.chromatic_note_midi != input.chromatic_midi {
                 self.chromatic_note_midi = input.chromatic_midi;
@@ -371,12 +360,9 @@ impl DisplayMeter {
             } else if peg_turn {
                 self.decay_frozen = false;
                 self.frozen_cents = 0.0;
-                self.cents_ring_len = 0;
-                self.cents_ring_pos = 0;
-                self.oe_init = false;
-                self.disp_oe_init = false;
-                self.envelope.reset();
-                self.detent_weight = 0.0;
+                self.frozen_display_cents = 0.0;
+                self.frozen_in_tune_confirmed = false;
+                self.kalman.reset();
                 self.in_tune_confirmed_hold = false;
                 self.in_tune_accum_us = 0;
             }
@@ -399,14 +385,15 @@ impl DisplayMeter {
                 chime_triggered: false,
                 tuned_mask: self.tuned_mask,
             };
-            self.transient_id_hops = 0;
+            self.transient_id_elapsed_us = 0;
             self.has_active_lock = true;
+            self.prev_rms = input.rms;
             self.last_reading = Some(reading);
             return reading;
         }
 
-        // Track instantaneous departure away from 0c so upstream tracker smoothing
-        // can never mask a fast peg turn while alternating beating stays unaffected.
+        // Track monotonic outward departure on raw instant_cents so a fast peg
+        // turn blocks latch/chime immediately while alternating beating stays unaffected.
         let instant_abs = input.instant_cents.abs();
         if self.prev_instant_valid {
             let moved_away = input.instant_cents.signum() == self.prev_instant_cents.signum()
@@ -421,16 +408,28 @@ impl DisplayMeter {
         }
         self.prev_instant_cents = input.instant_cents;
         self.prev_instant_valid = true;
-        let instant_ramping_out = self.away_streak >= 3
-            || (self.away_streak >= 2 && instant_abs > tol);
+        let instant_ramping_out =
+            self.away_streak >= 3 || (self.away_streak >= 2 && instant_abs > tol);
 
-        let settled = self.push_and_check_settled(input.raw_cents, tol, dt_sec);
-        let smooth_c = self.filter_one_euro(input.raw_cents, dt_sec);
-        let env = self
-            .envelope
-            .push(input.raw_cents, input.rms, self.lock_peak_rms);
-        let display_c = self.filter_display_one_euro(env.center_cents, dt_sec);
-        let eff_abs = smooth_c.abs();
+        // Feed unsmoothed instant_cents directly into PitchKalman so upstream smoothing
+        // never conceals peg turns or delays step response.
+        let k = self.kalman.update(
+            input.instant_cents,
+            input.rms,
+            input.noise_gate_rms,
+            input.confidence,
+            input.harmonic_fit,
+            dt_sec,
+        );
+        let c = k.cents;
+        let rate = k.velocity_cps.abs();
+        let std_dev = k.std_dev_cents;
+
+        let settled = k.ready
+            && !instant_ramping_out
+            && rate <= self.cfg.confirm_max_rate_cps
+            && std_dev <= tol.max(1.5);
+        let in_zone_steady = settled && c.abs() <= tol;
 
         let is_chromatic = input.chromatic_midi.is_some();
         let valid_string_bit = if !is_chromatic {
@@ -442,49 +441,34 @@ impl DisplayMeter {
             None
         };
         let mut is_latched = valid_string_bit.is_some_and(|bit| (self.tuned_mask & bit) != 0);
-        let stay_margin = if is_latched {
-            self.cfg.unlatch_hysteresis_cents
-        } else {
-            self.cfg.confirm_stay_hysteresis_cents
-        };
-
-        let in_zone_steady = settled
-            && !instant_ramping_out
-            && input.raw_cents.abs() <= tol
-            && eff_abs <= tol
-            && display_c.abs() <= tol;
-        let reconfirm_us = (self.cfg.in_tune_confirm_us / 2).max(self.cfg.detent_accum_us);
+        // Keep visual green stay tight to tol + confirm_stay_hysteresis_cents so
+        // honest sub-cent readout never shows green far outside tolerance, while
+        // tuned_mask retains the wider unlatch_hysteresis_cents latch band.
+        let stay_margin = self.cfg.confirm_stay_hysteresis_cents;
+        let reconfirm_us = (self.cfg.in_tune_confirm_us / 2).max(40_000);
         let required_confirm_us = if is_latched {
             reconfirm_us
         } else {
             self.cfg.in_tune_confirm_us
         };
 
-        // Synchronize visual confirmation with the dwell hold so transient pass-throughs
-        // cannot flash green before settling for `required_confirm_us`, while brief
-        // in-tolerance shimmer leaks rather than cliff-resetting accumulated dwell.
         let confirmed = if !self.in_tune_confirmed_hold {
             if in_zone_steady {
                 self.in_tune_accum_us = self
                     .in_tune_accum_us
                     .saturating_add(self.cfg.hop_dt_us)
                     .min(self.cfg.in_tune_confirm_us);
-            } else if !instant_ramping_out && input.raw_cents.abs() <= tol && eff_abs <= tol {
+            } else {
+                // Leaky decay (-2 * dt) prevents brief shimmer from cliff-resetting dwell.
                 self.in_tune_accum_us = self
                     .in_tune_accum_us
                     .saturating_sub(self.cfg.hop_dt_us.saturating_mul(2));
-            } else {
-                self.in_tune_accum_us = 0;
             }
             in_zone_steady && self.in_tune_accum_us >= required_confirm_us
         } else {
-            let stay_recent_slope_max = (self.cfg.stability_max_recent_slope_cps * 1.6).max(28.0);
-            let inside_tol = eff_abs <= tol && input.raw_cents.abs() <= tol;
-            let stay_ok = eff_abs <= tol + stay_margin
-                && input.raw_cents.abs() <= tol + stay_margin + 0.5
-                && !instant_ramping_out
-                && self.last_step_abs <= self.cfg.confirm_stay_max_step_cents
-                && (inside_tol || self.last_recent_drift_cps <= stay_recent_slope_max);
+            let stay_ok = !instant_ramping_out
+                && c.abs() <= tol + stay_margin
+                && rate <= self.cfg.stay_max_rate_cps;
             if !stay_ok {
                 self.in_tune_accum_us = 0;
             } else if in_zone_steady {
@@ -497,8 +481,6 @@ impl DisplayMeter {
         };
         self.in_tune_confirmed_hold = confirmed;
 
-        // Latch & chime trigger strictly on unlatched strings reaching the full
-        // `in_tune_confirm_us` dwell with steady, non-ramping in-tolerance readings.
         let mut chime_triggered = false;
         if let Some(bit) = valid_string_bit {
             if !is_latched {
@@ -511,7 +493,7 @@ impl DisplayMeter {
                         self.chime_cooldown_rem_us = self.cfg.chime_cooldown_us;
                     }
                 }
-            } else if eff_abs > tol + self.cfg.unlatch_hysteresis_cents {
+            } else if c.abs() > tol + self.cfg.unlatch_hysteresis_cents {
                 self.out_of_tune_accum_us =
                     self.out_of_tune_accum_us.saturating_add(self.cfg.hop_dt_us);
                 if self.out_of_tune_accum_us >= self.cfg.unlatch_hold_us {
@@ -524,15 +506,10 @@ impl DisplayMeter {
             }
         }
 
-        // Engage detent ramp smoothly during dwell, then pin dead-center 0.0c on
-        // every confirmed green hop so the needle never creeps or wobbles while green.
-        let detent_engage =
-            confirmed || (in_zone_steady && self.in_tune_accum_us >= self.cfg.detent_accum_us);
-        let display_cents = if confirmed {
-            self.detent_weight = 1.0;
+        let display_cents = if confirmed && self.cfg.pin_zero_when_confirmed {
             0.0
         } else {
-            self.step_detent(detent_engage)
+            c
         };
         let in_tune_progress = if confirmed {
             1.0
@@ -549,15 +526,15 @@ impl DisplayMeter {
             && input.rms < self.lock_peak_rms * self.cfg.decay_freeze_rms_ratio
         {
             self.decay_frozen = true;
-            self.frozen_cents = input.raw_cents;
+            self.frozen_cents = c;
             self.frozen_display_cents = display_cents;
             self.frozen_in_tune_confirmed = true;
         }
 
-        let spread_cents = if confirmed || self.decay_frozen {
+        let spread_cents = if self.decay_frozen || (confirmed && self.cfg.pin_zero_when_confirmed) {
             0.0
         } else {
-            env.spread_cents
+            k.spread_cents
         };
         let reading = MeterReading {
             display_cents,
@@ -569,98 +546,11 @@ impl DisplayMeter {
             chime_triggered,
             tuned_mask: self.tuned_mask,
         };
-        self.transient_id_hops = 0;
+        self.transient_id_elapsed_us = 0;
         self.has_active_lock = true;
+        self.prev_rms = input.rms;
         self.last_reading = Some(reading);
         reading
-    }
-
-    fn push_and_check_settled(&mut self, cents: f64, tol_cents: f64, dt_sec: f64) -> bool {
-        self.cents_ring[self.cents_ring_pos] = cents;
-        self.cents_ring_pos = (self.cents_ring_pos + 1) % STABILITY_RING_CAP;
-        if self.cents_ring_len < STABILITY_RING_CAP {
-            self.cents_ring_len += 1;
-        }
-        if self.cents_ring_len < STABILITY_MIN_LEN {
-            self.last_step_abs = 0.0;
-            self.last_recent_drift_cps = 0.0;
-            return false;
-        }
-        let oldest_idx = if self.cents_ring_len < STABILITY_RING_CAP {
-            0
-        } else {
-            self.cents_ring_pos
-        };
-        let newest_idx = (self.cents_ring_pos + STABILITY_RING_CAP - 1) % STABILITY_RING_CAP;
-        let mut min_c = f64::INFINITY;
-        let mut max_c = f64::NEG_INFINITY;
-        for i in 0..self.cents_ring_len {
-            let idx = (oldest_idx + i) % STABILITY_RING_CAP;
-            let v = self.cents_ring[idx];
-            if v < min_c {
-                min_c = v;
-            }
-            if v > max_c {
-                max_c = v;
-            }
-        }
-        let oldest = self.cents_ring[oldest_idx];
-        let newest = self.cents_ring[newest_idx];
-        let dt_window = (self.cents_ring_len - 1) as f64 * dt_sec;
-        let max_span = (tol_cents * 1.5).max(3.5);
-        let full_drift_cps = (newest - oldest).abs() / dt_window;
-        let back_3 = self.cents_ring[(newest_idx + STABILITY_RING_CAP - 3) % STABILITY_RING_CAP];
-        let back_1 = self.cents_ring[(newest_idx + STABILITY_RING_CAP - 1) % STABILITY_RING_CAP];
-        let recent_drift_cps = (newest - back_3).abs() / (3.0 * dt_sec);
-        let last_step_abs = (newest - back_1).abs();
-        let last_step_cps = last_step_abs / dt_sec;
-        self.last_step_abs = last_step_abs;
-        self.last_recent_drift_cps = recent_drift_cps;
-        (max_c - min_c) <= max_span
-            && full_drift_cps <= self.cfg.stability_max_slope_cps
-            && recent_drift_cps <= self.cfg.stability_max_recent_slope_cps
-            && last_step_cps <= self.cfg.stability_max_step_cps
-    }
-
-    fn filter_one_euro(&mut self, cents: f64, dt_sec: f64) -> f64 {
-        if !self.oe_init {
-            self.oe_x = cents;
-            self.oe_dx = 0.0;
-            self.oe_init = true;
-            return cents;
-        }
-        let raw_dx = (cents - self.oe_x) / dt_sec;
-        let a_d = smoothing_alpha(self.cfg.one_euro_d_cutoff, dt_sec);
-        self.oe_dx += a_d * (raw_dx - self.oe_dx);
-        let cutoff = self.cfg.one_euro_min_cutoff + self.cfg.one_euro_beta * self.oe_dx.abs();
-        let a_x = smoothing_alpha(cutoff, dt_sec);
-        self.oe_x += a_x * (cents - self.oe_x);
-        self.oe_x
-    }
-
-    fn filter_display_one_euro(&mut self, cents: f64, dt_sec: f64) -> f64 {
-        if !self.disp_oe_init {
-            self.disp_oe_x = cents;
-            self.disp_oe_dx = 0.0;
-            self.disp_oe_init = true;
-            return cents;
-        }
-        let raw_dx = (cents - self.disp_oe_x) / dt_sec;
-        let a_d = smoothing_alpha(self.cfg.one_euro_d_cutoff, dt_sec);
-        self.disp_oe_dx += a_d * (raw_dx - self.disp_oe_dx);
-        let cutoff = self.cfg.one_euro_min_cutoff + self.cfg.one_euro_beta * self.disp_oe_dx.abs();
-        let a_x = smoothing_alpha(cutoff, dt_sec);
-        self.disp_oe_x += a_x * (cents - self.disp_oe_x);
-        self.disp_oe_x
-    }
-
-    fn step_detent(&mut self, engage: bool) -> f64 {
-        if engage {
-            self.detent_weight = (self.detent_weight + self.cfg.detent_step).min(1.0);
-        } else {
-            self.detent_weight = (self.detent_weight - self.cfg.detent_step).max(0.0);
-        }
-        self.disp_oe_x * (1.0 - self.detent_weight)
     }
 }
 
@@ -675,6 +565,8 @@ mod tests {
             rms,
             tolerance_cents: tol,
             noise_gate_rms: 0.0022,
+            confidence: 0.85,
+            harmonic_fit: 1.0,
             string_index: Some(4),
             string_count: 6,
             chromatic_midi: None,
@@ -685,7 +577,7 @@ mod tests {
     #[test]
     fn codex_p1_peg_turn_ramp_never_latches_or_chimes() {
         let mut meter = DisplayMeter::default();
-        // 6 hops at 0c, then 7 hops rising +0.6c/hop up to +4.2c (outside tol=3.0c).
+        // 6 hops at 0c (120 ms < 140 ms dwell), then rising +0.6c/hop (+30 cps > 16 cps).
         for i in 0..6 {
             let r = meter.update(inp(0.0, 0.12, 3.0, i == 0));
             assert!(!r.chime_triggered, "hop {i} chimed too early");
@@ -706,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn shimmer_inside_tolerance_confirms_without_strobing_and_freezes_only_confirmed() {
+    fn shimmer_inside_tolerance_confirms_with_honest_cents_and_freezes_only_confirmed() {
         let mut meter = DisplayMeter::default();
         let mut saw_confirmed = false;
         let mut drops = 0usize;
@@ -723,10 +615,10 @@ mod tests {
         assert_eq!(drops, 0, "confirmation must not strobe during ±0.4c shimmer");
         assert_ne!(meter.tuned_mask() & (1 << 4), 0, "expected string 4 latched");
 
-        // Confirmed quiet decay freezes at dead-center 0.0c.
+        // Confirmed quiet decay freezes honestly.
         let r_freeze = meter.update(inp(0.2, 0.005, 2.0, false));
         assert!(r_freeze.decay_frozen);
-        assert!(r_freeze.display_cents.abs() < 0.1);
+        assert!(r_freeze.display_cents.abs() < 0.5);
 
         // Out-of-tune reading NEVER freezes even at quiet rms.
         meter.clear_lock();
@@ -739,49 +631,58 @@ mod tests {
     }
 
     #[test]
-    fn tightening_tolerance_while_frozen_restores_physical_cents() {
+    fn pin_zero_defaults_false_and_can_be_toggled() {
         let mut meter = DisplayMeter::default();
+        assert!(!meter.config().pin_zero_when_confirmed);
+        let mut confirmed = None;
+        for hop in 0..20 {
+            let r = meter.update(inp(1.8, 0.08, 3.0, hop == 0));
+            if hop < 6 {
+                assert!(!r.in_tune_confirmed, "hop {hop} flashed green before 140ms dwell");
+            }
+            if r.in_tune_confirmed {
+                confirmed = Some(r);
+                assert!(
+                    (r.display_cents - 1.8).abs() < 0.25,
+                    "expected honest ~+1.8c readout when pin_zero=false, got {}",
+                    r.display_cents
+                );
+            }
+        }
+        assert!(confirmed.is_some());
+
+        meter.set_pin_zero_when_confirmed(true);
+        let pinned = meter.update(inp(1.8, 0.08, 3.0, false));
+        assert!(pinned.in_tune_confirmed);
+        assert_eq!(pinned.display_cents, 0.0);
+        assert_eq!(pinned.spread_cents, 0.0);
+    }
+
+    #[test]
+    fn tightening_tolerance_while_frozen_restores_physical_cents() {
+        let mut meter = DisplayMeter::new(MeterConfig {
+            pin_zero_when_confirmed: true,
+            ..Default::default()
+        });
         for hop in 0..30 {
             meter.update(inp(4.5, 0.12, 5.0, hop == 0));
         }
         let rf = meter.update(inp(4.5, 0.01, 5.0, false));
         assert!(rf.decay_frozen);
         assert!(rf.in_tune_confirmed);
-        assert!(rf.display_cents.abs() < 0.2);
+        assert_eq!(rf.display_cents, 0.0);
 
         let (dir, disp, confirmed) = meter.recompute_tolerance(4.5, Some(4), true, 2.0);
         assert_eq!(dir, 2);
         assert!(!confirmed);
-        assert!((disp - 4.5).abs() < 0.01);
+        assert!((disp - 4.5).abs() < 0.05);
     }
 
     #[test]
-    fn visual_confirmation_waits_for_dwell_and_pins_zero_display_cents() {
-        let mut meter = DisplayMeter::default();
-        let mut first_confirm_hop = None;
-        for hop in 0..20 {
-            let r = meter.update(inp(1.8, 0.08, 3.0, hop == 0));
-            if hop < 10 {
-                assert!(!r.in_tune_confirmed, "hop {hop} flashed green before 200ms dwell");
-            }
-            if r.in_tune_confirmed {
-                if first_confirm_hop.is_none() {
-                    first_confirm_hop = Some(hop);
-                }
-                assert_eq!(r.display_cents, 0.0, "hop {hop} wobbled while confirmed green");
-                assert_eq!(r.in_tune_progress, 1.0);
-            } else if hop >= 4 {
-                assert!(r.in_tune_progress > 0.0 && r.in_tune_progress < 1.0);
-            }
-        }
-        assert!(first_confirm_hop.is_some(), "expected steady +1.8c to confirm");
-    }
-
-    #[test]
-    fn instant_fft_beating_noise_does_not_starve_settled_confirm_or_drop_before_chime() {
+    fn instant_fft_beating_noise_confirms_and_stays_confirmed() {
         let mut meter = DisplayMeter::default();
         let mut confirmed_count = 0usize;
-        for hop in 0..20 {
+        for hop in 0..25 {
             let instant = if hop % 2 == 1 { 3.5 } else { 0.8 };
             let r = meter.update(MeterInput {
                 raw_cents: 1.7,
@@ -789,6 +690,8 @@ mod tests {
                 rms: 0.08,
                 tolerance_cents: 3.0,
                 noise_gate_rms: 0.0018,
+                confidence: 0.8,
+                harmonic_fit: 1.0,
                 string_index: Some(1),
                 string_count: 6,
                 chromatic_midi: None,
@@ -800,34 +703,54 @@ mod tests {
         }
         assert!(
             confirmed_count >= 5,
-            "expected settled +1.7c with ±1.8c instant beating noise to confirm, got {confirmed_count}"
+            "expected settled beating near +2.1c to confirm, got {confirmed_count}"
         );
-
         // Once confirmed near 0c, a zero-crossing shimmer (+0.40 -> -0.64) must stay green
         // so an arriving self-chime never rips the lock to muted.
-        let r1 = meter.update(MeterInput {
-            raw_cents: 0.40,
-            instant_cents: 0.40,
-            rms: 0.08,
-            tolerance_cents: 3.0,
-            noise_gate_rms: 0.0018,
-            string_index: Some(1),
-            string_count: 6,
-            chromatic_midi: None,
-            acquired: false,
+        let mut meter2 = DisplayMeter::default();
+        for hop in 0..12 {
+            meter2.update(inp(0.40, 0.08, 3.0, hop == 0));
+        }
+        let r1 = meter2.update(inp(0.40, 0.08, 3.0, false));
+        let r2 = meter2.update(inp(-0.64, 0.08, 3.0, false));
+        assert!(r1.in_tune_confirmed && r2.in_tune_confirmed);
+    }
+
+    #[test]
+    fn transient_hold_adapts_to_80ms_at_10ms_and_20ms_hops() {
+        for hop_dt_us in [10_000_u64, 20_000] {
+            let mut meter = DisplayMeter::new(MeterConfig {
+                hop_dt_us,
+                ..Default::default()
+            });
+            for h in 0..4 {
+                meter.update(inp(0.0, 0.08, 3.0, h == 0));
+            }
+            let max_hops = (80_000 / hop_dt_us) as usize;
+            for h in 0..max_hops {
+                assert!(
+                    meter.on_identifying().is_some(),
+                    "hop_dt_us={hop_dt_us} dropped early at hop {h}"
+                );
+            }
+            assert!(
+                meter.on_identifying().is_none(),
+                "hop_dt_us={hop_dt_us} failed to expire after 80ms"
+            );
+        }
+    }
+
+    #[test]
+    fn same_string_falling_rms_reacq_inflates_covariance_instead_of_resetting() {
+        let mut meter = DisplayMeter::new(MeterConfig {
+            hop_dt_us: 10_000,
+            ..Default::default()
         });
-        assert!(r1.in_tune_confirmed, "expected stay confirmed at +0.40c");
-        let r2 = meter.update(MeterInput {
-            raw_cents: -0.64,
-            instant_cents: -0.70,
-            rms: 0.08,
-            tolerance_cents: 3.0,
-            noise_gate_rms: 0.0018,
-            string_index: Some(1),
-            string_count: 6,
-            chromatic_midi: None,
-            acquired: false,
-        });
-        assert!(r2.in_tune_confirmed, "expected stay confirmed on +0.40 -> -0.64 zero-crossing shimmer");
+        for h in 0..25 {
+            meter.update(inp(0.5, 0.08, 3.0, h == 0));
+        }
+        assert!(meter.update(inp(0.5, 0.06, 3.0, false)).in_tune_confirmed);
+        let r = meter.update(inp(0.6, 0.05, 3.0, true));
+        assert!(r.in_tune_progress > 0.5, "expected dwell preserved on falling-RMS reacq, got {}", r.in_tune_progress);
     }
 }

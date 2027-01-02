@@ -1,11 +1,12 @@
 //! Target-free pitch evidence from a single Hann-windowed spectrum.
-use crate::harmonics::HarmonicConsensus;
+use crate::harmonics::{interpolate_peak_hz, score_harmonic_comb, HarmonicConsensus, SpectralPeak};
 
 pub(crate) struct Spectrum {
     pub primary: f64,
     pub amplitude: f64,
     pub harmonics: u8,
     pub score: f64,
+    pub harmonic_fit: f64,
     audible: [f64; 24],
     bin_hz: f64,
 }
@@ -37,8 +38,23 @@ pub(crate) fn spectrum(power: &[f64; 513], bin_hz: f64, attack_rms: f32) -> Opti
     spectrum_in_range(power, bin_hz, attack_rms, 24.0, 1200.0, 6, false)
 }
 
+#[cfg(test)]
 pub(crate) fn spectrum_in_range(
     power: &[f64; 513],
+    bin_hz: f64,
+    attack_rms: f32,
+    min_hz: f64,
+    max_hz: f64,
+    max_order: u8,
+    skip_chime: bool,
+) -> Option<Spectrum> {
+    spectrum_in_range_pv(power, None, bin_hz, attack_rms, min_hz, max_hz, max_order, skip_chime)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spectrum_in_range_pv(
+    power: &[f64; 513],
+    inst_hz: Option<&[f64; 513]>,
     bin_hz: f64,
     attack_rms: f32,
     min_hz: f64,
@@ -63,9 +79,7 @@ pub(crate) fn spectrum_in_range(
         if p < strongest * 0.001 || p <= power[k - 1] || p < power[k + 1] {
             continue;
         }
-        let left = (power[k - 1] / p).max(1e-12).ln();
-        let right = (power[k + 1] / p).max(1e-12).ln();
-        let hz = (k as f64 + 0.5 * (left - right) / (left + right)) * bin_hz;
+        let hz = interpolate_peak_hz(power, bin_hz, k, p, inst_hz);
         let peak = (hz, p.sqrt());
         if len < peaks.len() {
             peaks[len] = peak;
@@ -129,13 +143,24 @@ pub(crate) fn spectrum_in_range(
             }
         }
     }
-    answer.map(|(primary, amplitude, harmonics, score)| Spectrum {
-        primary,
-        amplitude,
-        harmonics,
-        score,
-        audible,
-        bin_hz,
+    answer.map(|(primary, amplitude, harmonics, score)| {
+        let mut comb_peaks = [SpectralPeak::default(); 24];
+        let mut total_sal = 0.0;
+        for (dst, &(hz, amp)) in comb_peaks.iter_mut().zip(peaks.iter()) {
+            *dst = SpectralPeak { hz, amp, rise: 0.0 };
+            total_sal += amp;
+        }
+        let comb = score_harmonic_comb(&comb_peaks[..peaks.len()], primary, total_sal, 0.0);
+        let harmonic_fit = if comb.count > 0 { comb.harmonic_fit } else { 1.0 };
+        Spectrum {
+            primary,
+            amplitude,
+            harmonics,
+            score,
+            harmonic_fit,
+            audible,
+            bin_hz,
+        }
     })
 }
 

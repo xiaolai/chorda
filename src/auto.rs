@@ -1,6 +1,8 @@
 use crate::{
-    pitch::{spectrum_in_range, Spectrum},
-    Decision, Hop, Tracker,
+    pitch::{spectrum_in_range_pv, Spectrum},
+    AnalyzedFrame, Decision, Hop, Measurement, Tracker, BINS, EXTREME_DETUNE_CENTS,
+    EXTREME_DETUNE_HOLD_HOPS, MIN_ACQ_CONFIDENCE, MIN_ACQ_HARMONIC_FIT, MPM_MIN_CLARITY,
+    MPM_SEED_MAX_HZ, MPM_SEED_MIN_HZ,
 };
 
 mod survey;
@@ -120,6 +122,20 @@ impl<const N: usize> AutoTuner<N> {
         self.tracker.noise_floor_rms
     }
 
+    /// Latest unfiltered measurement (including `confidence` and `harmonic_fit`).
+    pub fn measurement(&self) -> Option<Measurement> {
+        self.tracker.measurement
+    }
+
+    /// Gate `is_chime_freq` bin masking strictly behind active host chime playback.
+    pub fn set_ignore_chime(&mut self, ignore: bool) {
+        self.tracker.set_ignore_chime(ignore);
+    }
+
+    pub fn ignore_chime(&self) -> bool {
+        self.tracker.ignore_chime()
+    }
+
     /// Clear active lock and pitch continuity while preserving `Survey` capo history.
     pub fn release(&mut self) {
         self.tracker.release();
@@ -128,18 +144,92 @@ impl<const N: usize> AutoTuner<N> {
         self.attack = 0;
     }
 
-    pub fn process(&mut self, mut hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
-        let manual_string = hop.manual;
-        if self.survey.base != hop.targets_hz {
+    pub fn process(&mut self, hop: Hop<'_, N>, is_bleed: impl FnOnce(f64) -> bool) -> Decision {
+        let ignore_chime = self.tracker.ignore_chime();
+        self.process_inner(
+            hop.power,
+            None,
+            hop.bin_hz,
+            hop.rms,
+            hop.targets_hz,
+            hop.manual,
+            hop.tolerance_cents,
+            hop.noise_gate_rms,
+            None,
+            ignore_chime,
+            is_bleed,
+        )
+    }
+
+    /// Processes a `PcmFrontend` [`AnalyzedFrame`] with Phase-Vocoder `inst_hz`,
+    /// adaptive notch filtering, fixed `2×`-pad Bass FFT, and MPM/NSDF seeding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_analyzed(
+        &mut self,
+        frame: &AnalyzedFrame,
+        targets_hz: [f64; N],
+        manual: Option<usize>,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        ignore_chime: bool,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        let mpm_seed = frame.mpm_hz.filter(|&hz| {
+            frame.mpm_clarity >= MPM_MIN_CLARITY
+                && (MPM_SEED_MIN_HZ..=MPM_SEED_MAX_HZ).contains(&hz)
+        });
+        let min_target = targets_hz.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_target = targets_hz.iter().copied().fold(0.0_f64, f64::max);
+        let capo_factor = if self.auto_capo { 2.0 } else { 1.0 };
+        let use_bass =
+            frame.use_bass_band && min_target < 65.0 && max_target * capo_factor <= 300.0;
+        let (psd, inst_hz, df): (&[f64; BINS + 1], Option<&[f64; BINS + 1]>, f64) = if use_bass {
+            (&frame.bass_power, None, frame.bass_bin_hz)
+        } else {
+            (&frame.power, Some(&frame.inst_hz), frame.bin_hz)
+        };
+        self.process_inner(
+            psd,
+            inst_hz,
+            df,
+            frame.rms,
+            targets_hz,
+            manual,
+            tolerance_cents,
+            noise_gate_rms,
+            mpm_seed,
+            ignore_chime,
+            is_bleed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_inner(
+        &mut self,
+        power: &[f64; BINS + 1],
+        inst_hz: Option<&[f64; BINS + 1]>,
+        bin_hz: f64,
+        rms: f64,
+        mut targets_hz: [f64; N],
+        manual_string: Option<usize>,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        mpm_seed: Option<f64>,
+        ignore_chime: bool,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        if self.survey.base != targets_hz {
             let auto_capo = self.auto_capo;
             *self = Self::new(self.tracker.noise_floor_rms);
             self.auto_capo = auto_capo;
-            self.survey.base = hop.targets_hz;
+            self.tracker.set_ignore_chime(ignore_chime);
+            self.survey.base = targets_hz;
         }
         if self.auto_capo {
             self.survey.tick(manual_string);
         }
         self.tracker.begin(manual_string);
+        self.tracker.measurement = None;
         let last = self.pitch.take();
         let ringing = self.ringing.take();
         let low_target = self.survey.base.iter().any(|&t| t < 60.0);
@@ -156,30 +246,75 @@ impl<const N: usize> AutoTuner<N> {
         };
         let max_target = self.survey.base.iter().copied().fold(0.0_f64, f64::max);
         let capo_factor = if self.auto_capo { 2.0 } else { 1.0 };
-        let spectrum_cap = if hop.bin_hz > 0.0 {
-            510.0 * hop.bin_hz
+        let spectrum_cap = if bin_hz > 0.0 {
+            510.0 * bin_hz
         } else {
             1200.0
         };
         let max_hz = (max_target * capo_factor * 1.17)
             .max(1200.0)
             .min(spectrum_cap.max(1200.0));
-        let pitch = spectrum_in_range(
-            hop.power,
-            hop.bin_hz,
-            hop.noise_gate_rms,
+        let pitch = spectrum_in_range_pv(
+            power,
+            inst_hz,
+            bin_hz,
+            noise_gate_rms,
             min_hz,
             max_hz,
             max_order,
-            false,
+            ignore_chime,
         );
         let prior = self.tracker.active;
         let old = prior.map(|s| s.obs_hz);
         let sustaining = old.is_some();
         let held = prior.map_or(0, |s| s.held);
-        let observation = match self.tracker.gate(&hop, pitch, sustaining) {
+        let observation = match self
+            .tracker
+            .gate_rms(rms, noise_gate_rms, pitch, sustaining)
+        {
             Ok(hz) => hz,
-            Err(rejected) => return rejected,
+            Err(rejected) => {
+                // Allow a high-clarity MPM low-string seed through if the spectrum
+                // missed it (e.g. B0 near the lower edge of the main FFT).
+                if let Some(f_mpm) = mpm_seed {
+                    if rms >= f64::from(noise_gate_rms).min(0.004) {
+                        let slot = {
+                            let mut best = (0usize, f64::INFINITY);
+                            for (i, &t) in targets_hz.iter().enumerate() {
+                                let d = (f_mpm / t).log2().abs() * 1200.0;
+                                if d < best.1 {
+                                    best = (i, d);
+                                }
+                            }
+                            best
+                        };
+                        if slot.1 <= 260.0 {
+                            self.tracker.measurement = Some(Measurement {
+                                hz: f_mpm,
+                                confidence: 0.9,
+                                harmonic_fit: 1.0,
+                                harmonics: 1,
+                                score: (rms * std::f64::consts::SQRT_2) as f32,
+                            });
+                            let outcome = self.tracker.advance(
+                                Some(slot.0),
+                                f_mpm,
+                                f_mpm,
+                                false,
+                                false,
+                                self.auto_capo,
+                            );
+                            return self.tracker.project_decision(
+                                outcome,
+                                &targets_hz,
+                                tolerance_cents,
+                                false,
+                            );
+                        }
+                    }
+                }
+                return rejected;
+            }
         };
         let hz = observation.primary;
         let mut is_bleed = Some(is_bleed);
@@ -189,29 +324,39 @@ impl<const N: usize> AutoTuner<N> {
         }
         // 180 ms of stable evidence, longer than the ~150 ms attack.
         const SETTLED: u8 = crate::SETTLED;
-        // Measure once against the current fret. On a ringing guitar a pair of
-        // strings can resemble partials of a nonexistent lower fundamental.
-        let previous = self.tracker.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
+        // Measure once against the current fret across ALL instruments (N = 1..=12).
+        let previous_pair = self.tracker.locked_pair();
+        let previous = previous_pair.map_or(0.0, |(_, hz)| f64::from(hz));
         let fret = if self.auto_capo { self.capo() } else { 0 };
         let scale = 2.0_f64.powf(fret as f64 / 12.0);
-        // Keep `Sources` off during manual string selection (intentional #3934 scope).
-        let note = if N == 6
-            && !low_target
-            && max_target * scale < 900.0
-            && self.survey.base.iter().all(|&t| t >= 9.0 * hop.bin_hz)
-        {
-            let targets = std::array::from_fn(|i| hop.targets_hz[i] * scale);
-            self.tracker.measure(
-                hop.power,
-                hop.bin_hz,
-                &targets,
-                previous,
-                (manual_string.is_none() && (!self.auto_capo || self.detected_capo().is_some()))
-                    .then_some(hop.noise_gate_rms),
-            )
-        } else {
-            None
-        };
+        let scaled_targets: [f64; N] = std::array::from_fn(|i| targets_hz[i] * scale);
+        // Keep `Sources` off during manual string selection.
+        let mut note = self.tracker.measure_ex(
+            power,
+            inst_hz,
+            bin_hz,
+            &scaled_targets,
+            previous,
+            (manual_string.is_none() && (!self.auto_capo || self.detected_capo().is_some()))
+                .then_some(noise_gate_rms),
+            mpm_seed,
+            ignore_chime,
+            rms,
+        );
+        // If a low-order comb candidate fails harmonic_fit while the wide-order
+        // target-free observation recovers a much lower missing-fundamental bass
+        // note (e.g. HPF-filtered A0/B0 with only H6..H10 audible), prefer it.
+        if let Some(n) = note.as_ref() {
+            let source_confirmed = n.from_source || self.tracker.sources.owner() == Some(n.index);
+            if !source_confirmed
+                && (n.harmonic_fit as f32) < MIN_ACQ_HARMONIC_FIT
+                && (observation.harmonic_fit as f32) >= MIN_ACQ_HARMONIC_FIT
+                && observation.primary < 65.0
+                && observation.primary < n.hz * 0.6
+            {
+                note = None;
+            }
+        }
         if let Some(n) = note
             .as_ref()
             .filter(|n| self.tracker.sources.is_tail(n.index))
@@ -267,8 +412,8 @@ impl<const N: usize> AutoTuner<N> {
             }
             let r = note.hz / hz;
             let bin = |p: f64| {
-                hop.power
-                    .get((p / hop.bin_hz).round() as usize)
+                power
+                    .get((p / bin_hz).round() as usize)
                     .copied()
                     .unwrap_or(0.0)
             };
@@ -288,8 +433,6 @@ impl<const N: usize> AutoTuner<N> {
         });
         // Once the string is identified, fuse agreeing estimates before
         // smoothing. Keep the raw peak separate for independent capo votes.
-        // (Narrowed B1a keeps the 0.5 blend: dropping it regressed provenance 3->11
-        // and 3914 FreePats E4->A2 -30; residual collision exclusion stays in source.rs.)
         if let Some(n) = note.as_mut() {
             if self.tracker.sources.owner() == Some(n.index)
                 && Self::offset(hz, self.survey.base[n.index] * scale).is_some()
@@ -301,14 +444,13 @@ impl<const N: usize> AutoTuner<N> {
             }
         }
         // Select target matching AD's exact gating & pre-capo provisional slot persistence.
-        let applied_targets: [f64; N] = std::array::from_fn(|i| hop.targets_hz[i] * scale);
         let (slot, step_hz, suppress_lock, gate_kind) = self.select_target(
-            &applied_targets,
+            &scaled_targets,
             note.as_ref(),
             hz,
             previous,
-            hop.power,
-            hop.bin_hz,
+            power,
+            bin_hz,
             manual_string,
             sustaining,
             prior.and_then(|p| p.slot.map(|s| (s, p.hz))),
@@ -317,6 +459,83 @@ impl<const N: usize> AutoTuner<N> {
             self.release();
             return Decision::Muted;
         }
+        // Populate measurement metadata for host telemetry & Kalman weighting.
+        let (conf, fit, harm_count, score_val, from_source) = match note.as_ref() {
+            Some(n) => (
+                (n.amplitude / (rms * std::f64::consts::SQRT_2)).min(1.0) as f32,
+                n.harmonic_fit as f32,
+                n.count,
+                n.score as f32,
+                n.from_source,
+            ),
+            None => (
+                (observation.amplitude / (rms * std::f64::consts::SQRT_2)).min(1.0) as f32,
+                observation.harmonic_fit as f32,
+                observation.harmonics,
+                observation.score as f32,
+                false,
+            ),
+        };
+        let prev_slot = previous_pair.map(|(s, _)| s);
+        let prev_obs = prior.map_or(hz, |p| p.obs_hz);
+        let is_fresh_acq = prev_slot != slot
+            || (step_hz / previous.max(1e-9) - 1.0).abs() >= 0.012
+            || (hz / prev_obs.max(1e-9) - 1.0).abs() >= 0.012;
+        let source_confirmed =
+            from_source || slot.is_some_and(|s| self.tracker.sources.owner() == Some(s));
+        // Pre-capo discovery runs before `Sources` can activate: allow a crisp high-dominance
+        // clean pluck (`conf >= 0.85`) over a ringing neighbor while still rejecting scrapes.
+        let pre_capo_clean_dyad = self.auto_capo
+            && manual_string.is_none()
+            && self.detected_capo().is_none()
+            && conf >= 0.85
+            && harm_count >= 1;
+        if is_fresh_acq
+            && !source_confirmed
+            && !pre_capo_clean_dyad
+            && slot.is_some()
+            && !suppress_lock
+            && (fit < MIN_ACQ_HARMONIC_FIT || conf < MIN_ACQ_CONFIDENCE)
+        {
+            self.pitch = Some(observation);
+            return if self.tracker.active.is_none() {
+                Decision::Noise
+            } else {
+                Decision::Identifying
+            };
+        }
+        // Unified EXTREME_DETUNE_CENTS hold across all instruments.
+        if let Some(s) = slot {
+            let raw_cents = 1200.0 * (step_hz / scaled_targets[s]).log2();
+            if manual_string.is_none()
+                && !suppress_lock
+                && prev_slot != Some(s)
+                && raw_cents.abs() > EXTREME_DETUNE_CENTS
+            {
+                if self.tracker.extreme_detune_slot == Some(s) {
+                    self.tracker.extreme_detune_hops =
+                        self.tracker.extreme_detune_hops.saturating_add(1);
+                } else {
+                    self.tracker.extreme_detune_slot = Some(s);
+                    self.tracker.extreme_detune_hops = 1;
+                }
+                if self.tracker.extreme_detune_hops < EXTREME_DETUNE_HOLD_HOPS {
+                    self.pitch = Some(observation);
+                    return Decision::Identifying;
+                }
+            } else {
+                self.tracker.extreme_detune_hops = 0;
+                self.tracker.extreme_detune_slot = None;
+            }
+        }
+        self.tracker.measurement = Some(Measurement {
+            hz: step_hz,
+            confidence: conf,
+            harmonic_fit: fit,
+            harmonics: harm_count,
+            score: score_val,
+        });
+
         let voting = self.tracker.sources.voting();
         let mut outcome = self.tracker.advance(
             slot,
@@ -364,16 +583,16 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.clear_live_lock(true);
             self.tracker.sources = Default::default();
             let new_scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
-            for t in &mut hop.targets_hz {
+            for t in &mut targets_hz {
                 *t *= new_scale;
             }
             let (new_slot, new_hz, new_sup, new_gate) = self.select_target(
-                &hop.targets_hz,
+                &targets_hz,
                 None,
                 hz,
                 0.0,
-                hop.power,
-                hop.bin_hz,
+                power,
+                bin_hz,
                 manual_string,
                 sustaining,
                 None,
@@ -395,8 +614,8 @@ impl<const N: usize> AutoTuner<N> {
                 }
                 return self.tracker.project_decision(
                     remapped,
-                    &hop.targets_hz,
-                    hop.tolerance_cents,
+                    &targets_hz,
+                    tolerance_cents,
                     false,
                 );
             }
@@ -432,7 +651,7 @@ impl<const N: usize> AutoTuner<N> {
             GateKind::Normal => {}
         }
         let new_scale = 2.0_f64.powf(self.capo() as f64 / 12.0);
-        for t in &mut hop.targets_hz {
+        for t in &mut targets_hz {
             *t *= new_scale;
         }
         let disputed = self.auto_capo
@@ -443,7 +662,7 @@ impl<const N: usize> AutoTuner<N> {
             self.tracker.sources.interrupt();
         }
         self.tracker
-            .project_decision(outcome, &hop.targets_hz, hop.tolerance_cents, disputed)
+            .project_decision(outcome, &targets_hz, tolerance_cents, disputed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -554,7 +773,7 @@ enum GateKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PluckPhase, Settlement};
+    use crate::{pitch::spectrum_in_range, PluckPhase, Settlement};
 
     fn pluck<const N: usize>(
         tuner: &mut AutoTuner<N>,
@@ -1450,18 +1669,46 @@ mod tests {
 
     #[test]
     fn attack_wait_preserves_challenger_without_premature_lock() {
-        // N = 4 (UKULELE) ensures `note = None` so cold-start hops hit `GateKind::AttackWait`.
-        // Hop 0 opens active at 440.0 Hz (self.attack = 4). Hops 1..=3 feed 446.5 Hz
-        // (+1.48%, >= 1.2% away) while AttackWait counts down 3 -> 2 -> 1: AttackWait
-        // must preserve challenger so hop 3 promotes with slot=None, Acquiring { hops: 0 },
-        // smoothed_hz=None, held=3 (zero premature lock leak, kills W2-1 mutant).
+        // Now that all instruments (including N = 4 UKULELE) use score_harmonic_comb,
+        // verify UKULELE locks 446.5 Hz cleanly AND verify GateKind::AttackWait directly
+        // preserves an in-flight challenger without premature lock when note = None.
         let base = tuning::UKULELE;
+        let targets = tuning::frequencies(base, 440.0);
+        let power = [0.0; 513];
         let mut tuner = AutoTuner::new(0.0012);
-        assert_eq!(feed(&mut tuner, base, [440.0], None, false), Decision::Identifying);
+        let (slot0, hz0, sup0, gate0) = tuner.select_target(
+            &targets,
+            None,
+            440.0,
+            0.0,
+            &power,
+            48_000.0 / 8192.0,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(gate0, GateKind::AttackWait);
+        assert!(sup0);
+        tuner.tracker.begin(None);
+        tuner.tracker.advance(slot0, hz0, hz0, sup0, false, false);
         let init_id = tuner.tracker.active().unwrap().id;
         for hop_i in 0..3 {
-            let d = feed(&mut tuner, base, [446.5], None, false);
-            assert_eq!(d, Decision::Identifying, "hop {hop_i} must stay Identifying");
+            let (slot, hz, sup, gate) = tuner.select_target(
+                &targets,
+                None,
+                446.5,
+                0.0,
+                &power,
+                48_000.0 / 8192.0,
+                None,
+                true,
+                tuner.tracker.active().and_then(|p| p.slot.map(|s| (s, p.hz))),
+            );
+            assert_eq!(gate, GateKind::AttackWait);
+            assert!(sup);
+            tuner.tracker.begin(None);
+            let out = tuner.tracker.advance(slot, hz, hz, sup, false, false);
+            assert_ne!(out.phase, PluckPhase::Locked, "hop {hop_i} must not lock prematurely");
             if hop_i < 2 {
                 assert_eq!(
                     tuner.tracker.challenger().map(|c| c.hops),

@@ -4,13 +4,15 @@
 
 mod auto;
 mod chromatic;
+pub mod frontend;
 pub mod harmonics;
 pub mod meter;
 mod pitch;
 mod source;
 pub use auto::{tuning, AutoTuner, CapoStatus};
 pub use chromatic::{Chromatic, ChromaticHop};
-use harmonics::{score_harmonic_comb, SpectralPeak as Peak};
+pub use frontend::{AnalyzedFrame, DcBlocker, HighPass2, PcmFrontend};
+use harmonics::{interpolate_peak_hz, score_harmonic_comb, SpectralPeak as Peak};
 pub use meter::{DisplayMeter, MeterConfig, MeterInput, MeterReading};
 use source::Sources;
 
@@ -19,6 +21,11 @@ const EXTREME_DETUNE_CENTS: f64 = 150.0;
 const EXTREME_DETUNE_HOLD_HOPS: u8 = 3;
 const MIDPOINT_HYSTERESIS_EXIT_CENTS: f64 = 285.0;
 const MIDPOINT_HYSTERESIS_MARGIN_CENTS: f64 = 60.0;
+const MIN_ACQ_HARMONIC_FIT: f32 = 0.35;
+const MIN_ACQ_CONFIDENCE: f32 = 0.25;
+const MPM_MIN_CLARITY: f64 = 0.88;
+const MPM_SEED_MIN_HZ: f64 = 24.0;
+const MPM_SEED_MAX_HZ: f64 = 110.0;
 
 /// Input for one 20 ms hop. Targets are positive Hz, in the caller's string order.
 pub struct Hop<'a, const N: usize = 6> {
@@ -38,6 +45,7 @@ pub struct Hop<'a, const N: usize = 6> {
 pub struct Measurement {
     pub hz: f64,
     pub confidence: f32,
+    pub harmonic_fit: f32,
     pub harmonics: u8,
     pub score: f32,
 }
@@ -234,6 +242,7 @@ pub struct Tracker {
     miss_streak: u8,
     extreme_detune_hops: u8,
     extreme_detune_slot: Option<usize>,
+    ignore_chime: bool,
     pub noise_floor_rms: f32,
     pub measurement: Option<Measurement>,
 }
@@ -250,9 +259,19 @@ impl Tracker {
             miss_streak: 0,
             extreme_detune_hops: 0,
             extreme_detune_slot: None,
+            ignore_chime: false,
             noise_floor_rms,
             measurement: None,
         }
+    }
+
+    /// Gate `is_chime_freq` bin masking strictly behind active host chime playback.
+    pub fn set_ignore_chime(&mut self, ignore: bool) {
+        self.ignore_chime = ignore;
+    }
+
+    pub fn ignore_chime(&self) -> bool {
+        self.ignore_chime
     }
 
     fn begin(&mut self, manual_string: Option<usize>) {
@@ -310,15 +329,91 @@ impl Tracker {
         let manual_string = hop.manual;
         self.begin(manual_string);
         let previous_hz = self.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
-        let measurement = self.measure(
+        let measurement = self.measure_ex(
             hop.power,
+            None,
             hop.bin_hz,
             &hop.targets_hz,
             previous_hz,
             manual_string.is_none().then_some(hop.noise_gate_rms),
+            None,
+            self.ignore_chime,
+            hop.rms,
         );
+        self.finish_process(
+            measurement,
+            hop.rms,
+            &hop.targets_hz,
+            manual_string,
+            hop.tolerance_cents,
+            hop.noise_gate_rms,
+            is_bleed,
+        )
+    }
+
+    /// Processes a `PcmFrontend` [`AnalyzedFrame`] with Phase-Vocoder `inst_hz`,
+    /// adaptive notch filtering, fixed `2×`-pad Bass FFT, and MPM/NSDF seeding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_analyzed<const N: usize>(
+        &mut self,
+        frame: &AnalyzedFrame,
+        targets_hz: [f64; N],
+        manual: Option<usize>,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        ignore_chime: bool,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        assert!((1..=12).contains(&N));
+        self.begin(manual);
+        let previous_hz = self.locked_pair().map_or(0.0, |(_, hz)| f64::from(hz));
+        let mpm_seed = frame.mpm_hz.filter(|&hz| {
+            frame.mpm_clarity >= MPM_MIN_CLARITY
+                && (MPM_SEED_MIN_HZ..=MPM_SEED_MAX_HZ).contains(&hz)
+        });
+        let min_target = targets_hz.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_target = targets_hz.iter().copied().fold(0.0_f64, f64::max);
+        let use_bass = frame.use_bass_band && min_target < 65.0 && max_target <= 260.0;
+        let (psd, inst_hz, df): (&[f64; BINS + 1], Option<&[f64; BINS + 1]>, f64) = if use_bass {
+            (&frame.bass_power, None, frame.bass_bin_hz)
+        } else {
+            (&frame.power, Some(&frame.inst_hz), frame.bin_hz)
+        };
+        let measurement = self.measure_ex(
+            psd,
+            inst_hz,
+            df,
+            &targets_hz,
+            previous_hz,
+            manual.is_none().then_some(noise_gate_rms),
+            mpm_seed,
+            ignore_chime,
+            frame.rms,
+        );
+        self.finish_process(
+            measurement,
+            frame.rms,
+            &targets_hz,
+            manual,
+            tolerance_cents,
+            noise_gate_rms,
+            is_bleed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_process(
+        &mut self,
+        measurement: Option<Note>,
+        rms: f64,
+        targets_hz: &[f64],
+        manual_string: Option<usize>,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
         self.measurement = None;
-        let note = match self.gate(&hop, measurement, false) {
+        let note = match self.gate_rms(rms, noise_gate_rms, measurement, false) {
             Ok(note) => note,
             Err(rejected) => return rejected,
         };
@@ -330,8 +425,25 @@ impl Tracker {
             self.suppress_tail();
             return Decision::Identifying;
         }
-        let prev_locked_slot = self.locked_pair().map(|(s, _)| s);
-        let raw_cents = 1200.0 * (note.hz / hop.targets_hz[note.index]).log2();
+        let confidence = (note.amplitude / (rms * std::f64::consts::SQRT_2)).min(1.0) as f32;
+        let harmonic_fit = note.harmonic_fit as f32;
+        let prev_locked = self.locked_pair();
+        let prev_locked_slot = prev_locked.map(|(s, _)| s);
+        let prev_locked_hz = prev_locked.map_or(0.0, |(_, hz)| f64::from(hz));
+        let is_fresh_acq = prev_locked_slot != Some(note.index)
+            || (note.hz / prev_locked_hz - 1.0).abs() >= 0.012;
+        let source_confirmed = note.from_source || self.sources.owner() == Some(note.index);
+        if is_fresh_acq
+            && !source_confirmed
+            && (harmonic_fit < MIN_ACQ_HARMONIC_FIT || confidence < MIN_ACQ_CONFIDENCE)
+        {
+            return if self.active.is_none() {
+                Decision::Noise
+            } else {
+                Decision::Identifying
+            };
+        }
+        let raw_cents = 1200.0 * (note.hz / targets_hz[note.index]).log2();
         if manual_string.is_none()
             && prev_locked_slot != Some(note.index)
             && raw_cents.abs() > EXTREME_DETUNE_CENTS
@@ -351,21 +463,13 @@ impl Tracker {
         }
         self.measurement = Some(Measurement {
             hz: note.hz,
-            confidence: (note.amplitude / (hop.rms * 2.0_f64.sqrt())).min(1.0) as f32,
+            confidence,
+            harmonic_fit,
             harmonics: note.count,
             score: note.score as f32,
         });
         let outcome = self.advance(Some(note.index), note.hz, note.hz, false, false, false);
-        self.project_decision(outcome, &hop.targets_hz, hop.tolerance_cents, false)
-    }
-
-    fn gate<T, const N: usize>(
-        &mut self,
-        hop: &Hop<'_, N>,
-        measurement: Option<T>,
-        sustained: bool,
-    ) -> Result<T, Decision> {
-        self.gate_rms(hop.rms, hop.noise_gate_rms, measurement, sustained)
+        self.project_decision(outcome, targets_hz, tolerance_cents, false)
     }
 
     fn gate_rms<T>(
@@ -875,11 +979,13 @@ struct Note {
     index: usize,
     hz: f64,
     score: f64,
+    harmonic_fit: f64,
+    from_source: bool,
     count: u8,
     amplitude: f64,
 }
 
-fn nearest_target_cents(targets: &[f64; 6], f: f64) -> f64 {
+fn nearest_target_cents(targets: &[f64], f: f64) -> f64 {
     let mut best = f64::INFINITY;
     for &t in targets {
         let d = (f / t).log2().abs() * 1200.0;
@@ -890,30 +996,44 @@ fn nearest_target_cents(targets: &[f64; 6], f: f64) -> f64 {
     best
 }
 
-// Hann main-lobe maxima, interpolated on the log spectrum. Measure growth
-// separately from level so that a newly plucked string can beat louder sustain.
+// Hann main-lobe maxima, refined via Phase Vocoder inst_hz or canonical log-parabolic
+// interpolation. Measure growth separately from level so that a newly plucked string
+// can beat louder sustain.
 impl Tracker {
-    fn measure(
+    #[allow(clippy::too_many_arguments)]
+    fn measure_ex(
         &mut self,
         psd: &[f64],
+        inst_hz: Option<&[f64; BINS + 1]>,
         df: f64,
-        targets: &[f64; 6],
+        targets: &[f64],
         previous_hz: f64,
         attack_gate: Option<f32>,
+        mpm_seed: Option<f64>,
+        ignore_chime: bool,
+        rms: f64,
     ) -> Option<Note> {
         let previous_slot = self.locked_pair().map(|(s, _)| s);
+        let min_target = targets.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_bin = if df > 0.0 && min_target.is_finite() {
+            ((min_target * 0.72).max(20.0) / df).floor().max(3.0) as usize
+        } else {
+            3
+        }
+        .min(BINS - 1);
+
         let mut peaks = [Peak::default(); 32];
         let mut n = 0;
         let mut total = 0.0;
         let mut strongest = 0.0_f64;
-        for (k, &power) in psd[..BINS].iter().enumerate().skip(9) {
-            if !is_chime_freq(k as f64 * df) {
+        for (k, &power) in psd[..BINS].iter().enumerate().skip(min_bin) {
+            if !(ignore_chime && is_chime_freq(k as f64 * df)) {
                 total += power;
                 strongest = strongest.max(power);
             }
         }
-        // Reject diffuse spectra; don't need silence before the first pluck.
-        for k in 9..BINS {
+        // Reject diffuse spectra unless high-clarity MPM already locks a low pitch.
+        for k in min_bin..BINS {
             let p = psd[k];
             let amp = p.sqrt();
             let old = self.background[k] as f64;
@@ -921,7 +1041,7 @@ impl Tracker {
             if p < strongest * 0.0001
                 || p <= psd[k - 1]
                 || p < psd[k + 1]
-                || is_chime_freq(k as f64 * df)
+                || (ignore_chime && is_chime_freq(k as f64 * df))
             {
                 continue;
             }
@@ -941,9 +1061,7 @@ impl Tracker {
                 }
                 i
             };
-            let left = (psd[k - 1] / p).max(1e-12).ln();
-            let right = (psd[k + 1] / p).max(1e-12).ln();
-            let hz = (k as f64 + 0.5 * (left - right) / (left + right)) * df;
+            let hz = interpolate_peak_hz(psd, df, k, p, inst_hz);
             peaks[slot] = Peak {
                 hz,
                 amp,
@@ -951,6 +1069,28 @@ impl Tracker {
             };
         }
         if strongest <= total * 0.045 {
+            if let Some(f_mpm) = mpm_seed {
+                let mut index = 0;
+                let mut distance = f64::INFINITY;
+                for (j, &target) in targets.iter().enumerate() {
+                    let d = (f_mpm / target).log2().abs() * 1200.0;
+                    if d < distance {
+                        distance = d;
+                        index = j;
+                    }
+                }
+                if distance <= 260.0 && rms > 0.0 {
+                    return Some(Note {
+                        index,
+                        hz: f_mpm,
+                        score: rms * std::f64::consts::SQRT_2 / (1.0 + (distance / 165.0).powi(2)),
+                        harmonic_fit: 1.0,
+                        from_source: false,
+                        count: 1,
+                        amplitude: rms * std::f64::consts::SQRT_2,
+                    });
+                }
+            }
             return None;
         }
         let peaks = &peaks[..n];
@@ -960,95 +1100,133 @@ impl Tracker {
             .map(|q| q.amp + rise_weight * q.rise.max(0.0))
             .sum::<f64>();
         let mut best = Note::default();
+
+        let mut eval_candidate = |f: f64, from_divisor: bool, peak_hz: f64| {
+            let mut index = 0;
+            let mut distance = f64::INFINITY;
+            for (j, target) in targets.iter().enumerate() {
+                let d = (f / target).log2().abs() * 1200.0;
+                if d < distance {
+                    distance = d;
+                    index = j;
+                }
+            }
+            if distance > 260.0 {
+                return;
+            }
+            // Midpoint string-switch hysteresis: during a continuous pitch glide,
+            // keep the locked string across the equidistant midpoint unless a fresh pluck arrives.
+            if let Some(prev_idx) = previous_slot {
+                if prev_idx != index
+                    && prev_idx < targets.len()
+                    && previous_hz > 0.0
+                    && (f - previous_hz).abs() < 0.035 * previous_hz
+                {
+                    let d_prev = (f / targets[prev_idx]).log2().abs() * 1200.0;
+                    if d_prev <= MIDPOINT_HYSTERESIS_EXIT_CENTS
+                        && d_prev <= distance + MIDPOINT_HYSTERESIS_MARGIN_CENTS
+                    {
+                        index = prev_idx;
+                        distance = d_prev;
+                    }
+                }
+            }
+            let comb = score_harmonic_comb(peaks, f, total_salience, rise_weight);
+            if comb.count == 0 {
+                return;
+            }
+            // Only grant locked continuity when the partials actually support f directly
+            // (gcd == 1) and no louder unexplained lower pitch is present (e.g. A3 = 220 Hz
+            // arriving underneath a locked Ukulele A4 = 440 Hz).
+            let has_louder_lower = peaks.iter().any(|q| {
+                q.hz > 0.25 * f && q.hz < 0.85 * f && q.amp > comb.amplitude * 1.15
+            });
+            let keeps_locked = previous_hz > 0.0
+                && (f - previous_hz).abs() < 0.035 * previous_hz
+                && comb.gcd == 1
+                && !has_louder_lower;
+            let mut score = comb.score;
+            if !keeps_locked {
+                // Reject virtual missing fundamentals whose 1st AND 2nd harmonics are both
+                // absent (e.g. B3 + E4 cannot conjure a phantom E2 via {H3, H4, H6}).
+                if !comb.has_h1 && !comb.has_h2 {
+                    return;
+                }
+                score *= comb.harmonic_fit;
+                // Harmonic-GCD parsimony: if every audible matched partial shares a
+                // common factor g > 1, then g*f explains the exact same peaks more cleanly.
+                if comb.gcd > 1 {
+                    if nearest_target_cents(targets, f * f64::from(comb.gcd)) <= 260.0 {
+                        return;
+                    }
+                    // Above the top string (e.g. lone 656 Hz = 2*E4), keep alive with a
+                    // penalty so any full gcd==1 series still wins decisively.
+                    score *= 0.45;
+                }
+                // Reject a bare 2-peak missing-H1 sub-harmonic (e.g. 3:2 fifth {H2,H3}).
+                if !comb.has_h1
+                    && from_divisor
+                    && comb.count < 3
+                    && nearest_target_cents(targets, peak_hz) <= 260.0
+                {
+                    return;
+                }
+            }
+            // Continuity bonus: when another open string is an octave above, only odd
+            // partials distinguish a sustained low note from a newly plucked octave.
+            if (comb.hz - previous_hz).abs() < 0.035 * previous_hz {
+                let octave = targets[index] * 2.0;
+                if targets.iter().any(|&t| (t - octave).abs() < 0.012 * octave) {
+                    score += 0.6 * comb.odd_score;
+                } else {
+                    score *= 1.6;
+                }
+            }
+            // Tuning is a prior for choosing a string, never a term in its measured Hz.
+            score /= 1.0 + (distance / 165.0).powi(2);
+            if score > best.score {
+                best = Note {
+                    index,
+                    hz: comb.hz,
+                    score,
+                    harmonic_fit: comb.harmonic_fit,
+                    from_source: false,
+                    count: comb.count,
+                    amplitude: comb.amplitude,
+                };
+            }
+        };
+
         for p in peaks {
             // Propose candidate fundamentals across prime partial divisors {1, 2, 3, 5}.
             // Every valid series with an audible H1, H2, H3, or H5 is discovered once, while
             // composite divisors (4, 6) are avoided so lone high peaks never alias downward.
             for divisor in [1usize, 2, 3, 5] {
-                let f = p.hz / divisor as f64;
+                eval_candidate(p.hz / divisor as f64, divisor >= 2, p.hz);
+            }
+        }
+        // Fuse high-clarity MPM/NSDF fundamental as an explicit candidate seed.
+        if let Some(f_mpm) = mpm_seed {
+            eval_candidate(f_mpm, false, f_mpm);
+            if best.score == 0.0 && rms > 0.0 {
                 let mut index = 0;
                 let mut distance = f64::INFINITY;
-                for (j, target) in targets.iter().enumerate() {
-                    let d = (f / target).log2().abs() * 1200.0;
+                for (j, &target) in targets.iter().enumerate() {
+                    let d = (f_mpm / target).log2().abs() * 1200.0;
                     if d < distance {
                         distance = d;
                         index = j;
                     }
                 }
-                if distance > 260.0 {
-                    continue;
-                }
-                // Midpoint string-switch hysteresis: during a continuous pitch glide,
-                // keep the locked string across the equidistant midpoint unless a fresh pluck arrives.
-                if let Some(prev_idx) = previous_slot {
-                    if prev_idx != index
-                        && previous_hz > 0.0
-                        && (f - previous_hz).abs() < 0.035 * previous_hz
-                    {
-                        let d_prev = (f / targets[prev_idx]).log2().abs() * 1200.0;
-                        if d_prev <= MIDPOINT_HYSTERESIS_EXIT_CENTS
-                            && d_prev <= distance + MIDPOINT_HYSTERESIS_MARGIN_CENTS
-                        {
-                            index = prev_idx;
-                            distance = d_prev;
-                        }
-                    }
-                }
-                let comb = score_harmonic_comb(peaks, f, total_salience, rise_weight);
-                if comb.count == 0 {
-                    continue;
-                }
-                // Only grant locked continuity when the partials actually support f directly
-                // (gcd == 1), never letting a locked low string steal a pure upper pluck.
-                let keeps_locked = previous_hz > 0.0
-                    && (f - previous_hz).abs() < 0.035 * previous_hz
-                    && comb.gcd == 1;
-                let mut score = comb.score;
-                if !keeps_locked {
-                    // Reject virtual missing fundamentals whose 1st AND 2nd harmonics are both
-                    // absent (e.g. B3 + E4 cannot conjure a phantom E2 via {H3, H4, H6}).
-                    if !comb.has_h1 && !comb.has_h2 {
-                        continue;
-                    }
-                    score *= comb.harmonic_fit;
-                    // Harmonic-GCD parsimony: if every audible matched partial shares a
-                    // common factor g > 1, then g*f explains the exact same peaks more cleanly.
-                    if comb.gcd > 1 {
-                        if nearest_target_cents(targets, f * f64::from(comb.gcd)) <= 260.0 {
-                            continue;
-                        }
-                        // Above the top string (e.g. lone 656 Hz = 2*E4), keep alive with a
-                        // penalty so any full gcd==1 series still wins decisively.
-                        score *= 0.45;
-                    }
-                    // Reject a bare 2-peak missing-H1 sub-harmonic (e.g. 3:2 fifth {H2,H3}).
-                    if !comb.has_h1
-                        && divisor >= 2
-                        && comb.count < 3
-                        && nearest_target_cents(targets, p.hz) <= 260.0
-                    {
-                        continue;
-                    }
-                }
-                // Continuity bonus: when another open string is an octave above, only odd
-                // partials distinguish a sustained low note from a newly plucked octave.
-                if (comb.hz - previous_hz).abs() < 0.035 * previous_hz {
-                    let octave = targets[index] * 2.0;
-                    if targets.iter().any(|&t| (t - octave).abs() < 0.012 * octave) {
-                        score += 0.6 * comb.odd_score;
-                    } else {
-                        score *= 1.6;
-                    }
-                }
-                // Tuning is a prior for choosing a string, never a term in its measured Hz.
-                score /= 1.0 + (distance / 165.0).powi(2);
-                if score > best.score {
+                if distance <= 260.0 {
                     best = Note {
                         index,
-                        hz: comb.hz,
-                        score,
-                        count: comb.count,
-                        amplitude: comb.amplitude,
+                        hz: f_mpm,
+                        score: rms * std::f64::consts::SQRT_2 / (1.0 + (distance / 165.0).powi(2)),
+                        harmonic_fit: 1.0,
+                        from_source: false,
+                        count: 1,
+                        amplitude: rms * std::f64::consts::SQRT_2,
                     };
                 }
             }

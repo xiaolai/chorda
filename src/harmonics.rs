@@ -5,9 +5,15 @@
 /// Minimum plausible guitar-string inharmonicity coefficient `B`.
 pub const B_MIN: f64 = 0.0;
 /// Maximum plausible guitar-string inharmonicity coefficient `B`.
-pub const B_MAX: f64 = 0.0006;
+pub const B_MAX: f64 = 0.0004;
 /// Exponential moving average smoothing factor for wire stiffness `B`.
 const B_EMA_ALPHA: f64 = 0.35;
+/// Slew-limit factor applied to `stretch_factor` per hop.
+const STIFFNESS_SF_ALPHA: f64 = 0.15;
+/// Maximum `stretch_factor` change permitted per hop.
+const STIFFNESS_SF_MAX_STEP: f64 = 0.0002;
+/// Minimum partial SNR required to enter the stiffness OLS fit.
+const STIFFNESS_MIN_SNR: f64 = 15.0;
 
 /// Returns the maximum PSD power within `±2` bins of `f0`.
 pub fn psd_peak_near(psd: &[f64], df: f64, f0: f64) -> f64 {
@@ -299,14 +305,31 @@ struct PartialObs {
     power: f64,
 }
 
-fn interpolate_peak_hz(psd: &[f64], df: f64, k: usize, p: f64) -> f64 {
+/// Estimates a spectral peak's frequency in Hz using Phase-Vocoder instantaneous
+/// frequency when `inst_hz` supplies a finite reading within `±0.55 * df` of bin `k`,
+/// otherwise falling back to 3-point log-parabolic interpolation.
+pub fn interpolate_peak_hz(
+    psd: &[f64],
+    df: f64,
+    k: usize,
+    p: f64,
+    inst_hz: Option<&[f64; 513]>,
+) -> f64 {
+    let center_hz = k as f64 * df;
+    if let Some(inst) = inst_hz {
+        if let Some(&pv_hz) = inst.get(k) {
+            if pv_hz.is_finite() && pv_hz > 0.0 && (pv_hz - center_hz).abs() <= 0.55 * df {
+                return pv_hz;
+            }
+        }
+    }
     if k == 0 || k + 1 >= psd.len() || p <= 0.0 || !p.is_finite() {
-        return k as f64 * df;
+        return center_hz;
     }
     let left_raw = psd[k - 1];
     let right_raw = psd[k + 1];
     if !left_raw.is_finite() || left_raw <= 0.0 || !right_raw.is_finite() || right_raw <= 0.0 {
-        return k as f64 * df;
+        return center_hz;
     }
     let left = (left_raw / p).max(1e-12).ln();
     let right = (right_raw / p).max(1e-12).ln();
@@ -320,6 +343,16 @@ fn interpolate_peak_hz(psd: &[f64], df: f64, k: usize, p: f64) -> f64 {
 }
 
 fn psd_peak_near_bin(psd: &[f64], df: f64, center_hz: f64, half_bins: usize) -> (usize, f64, f64) {
+    psd_peak_near_bin_pv(psd, df, center_hz, half_bins, None)
+}
+
+fn psd_peak_near_bin_pv(
+    psd: &[f64],
+    df: f64,
+    center_hz: f64,
+    half_bins: usize,
+    inst_hz: Option<&[f64; 513]>,
+) -> (usize, f64, f64) {
     if !center_hz.is_finite()
         || center_hz <= 0.0
         || !df.is_finite()
@@ -352,7 +385,7 @@ fn psd_peak_near_bin(psd: &[f64], df: f64, center_hz: f64, half_bins: usize) -> 
     if best_p <= 0.0 {
         return (best_k, center_hz, 0.0);
     }
-    let hz = interpolate_peak_hz(psd, df, best_k, best_p);
+    let hz = interpolate_peak_hz(psd, df, best_k, best_p, inst_hz);
     (best_k, hz, best_p)
 }
 
@@ -440,20 +473,52 @@ fn fit_stiffness_ols(obs: &[PartialObs], skip_idx: Option<usize>) -> Option<(f64
 }
 
 /// Zero-allocation wire-stiffness inharmonicity (`B`) estimator and de-stretcher
-/// implementing $f_n = n f_1 \sqrt{1 + B n^2}$ over high-SNR sustain frames.
-#[derive(Clone, Copy, Debug, Default)]
+/// implementing $f_n = n f_1 \sqrt{1 + B n^2}$ over high-SNR sustain partials `n = 2..=6`
+/// (excluding body-coupled `H1`) with slew-limited `stretch_factor`.
+#[derive(Clone, Copy, Debug)]
 pub struct StiffnessEstimator {
     b_ema: f64,
+    smoothed_factor: f64,
     valid: bool,
+    enabled: bool,
+}
+
+impl Default for StiffnessEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StiffnessEstimator {
+    /// Defaulted OFF based on 4-WAV empirical A/B measurement (v0.4.0):
+    /// enabling stiffness worsened raw `|delta_cents|` p99 on 3/4 WAVs
+    /// (`20a5`: 13.980->14.036, `336b`: 16.534->16.537, `031f`: 15.958->15.979)
+    /// and p95 on `336b` (9.865->9.959) and `ce82` (9.074->9.088).
+    pub const DEFAULT_ENABLED: bool = false;
+
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            b_ema: 0.0,
+            smoothed_factor: 1.0,
+            valid: false,
+            enabled: Self::DEFAULT_ENABLED,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.smoothed_factor = 1.0;
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn reset(&mut self) {
         self.b_ema = 0.0;
+        self.smoothed_factor = 1.0;
         self.valid = false;
     }
 
@@ -465,7 +530,11 @@ impl StiffnessEstimator {
         self.b_ema
     }
 
-    /// Updates `B` when `can_update` holds and returns the multiplicative
+    pub fn stretch_factor(&self) -> f64 {
+        self.smoothed_factor
+    }
+
+    /// Updates `B` when `can_update` holds and returns the slew-limited multiplicative
     /// de-stretching factor (`0.995..=1.0`) to apply to the measured pitch.
     pub fn destretch(
         &mut self,
@@ -476,22 +545,43 @@ impl StiffnessEstimator {
         can_update: bool,
         bass_band: bool,
     ) -> f64 {
-        if !approx_f0_hz.is_finite() || approx_f0_hz <= 0.0 || !df.is_finite() || df <= 0.0 {
+        self.destretch_pv(psd, None, df, approx_f0_hz, min_bin, can_update, bass_band)
+    }
+
+    /// Variant of [`Self::destretch`] accepting optional Phase-Vocoder `inst_hz`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn destretch_pv(
+        &mut self,
+        psd: &[f64],
+        inst_hz: Option<&[f64; 513]>,
+        df: f64,
+        approx_f0_hz: f64,
+        min_bin: usize,
+        can_update: bool,
+        bass_band: bool,
+    ) -> f64 {
+        if !self.enabled
+            || !approx_f0_hz.is_finite()
+            || approx_f0_hz <= 0.0
+            || !df.is_finite()
+            || df <= 0.0
+        {
             return 1.0;
         }
 
-        let max_n = if bass_band { 8_usize } else { 5_usize };
+        // Exclude body-coupled H1 across all bands; fit n = 2..=6 (skip H2 near mains hum).
         let h2_near_hum = bass_band
             && approx_f0_hz < 35.0
             && ((48.0..=52.0).contains(&(2.0 * approx_f0_hz))
                 || (58.0..=62.5).contains(&(2.0 * approx_f0_hz)));
-        let start_n = if h2_near_hum { 3_usize } else { 1_usize };
+        let start_n = if h2_near_hum { 3_usize } else { 2_usize };
+        let max_n = 6_usize;
 
         let mut obs = [PartialObs {
             n: 0.0,
             hz: 0.0,
             power: 0.0,
-        }; 8];
+        }; 6];
         let mut obs_len = 0_usize;
         for n in start_n..=max_n {
             let nf = n as f64;
@@ -503,12 +593,12 @@ impl StiffnessEstimator {
             {
                 continue;
             }
-            let (k, hz, power) = psd_peak_near_bin(psd, df, exp_hz, 2);
+            let (k, hz, power) = psd_peak_near_bin_pv(psd, df, exp_hz, 2, inst_hz);
             if k < min_bin || power <= 0.0 || !hz.is_finite() || hz <= 0.0 {
                 continue;
             }
             let snr = power / local_noise_floor(psd, k, min_bin);
-            if snr <= 10.0 {
+            if snr < STIFFNESS_MIN_SNR {
                 continue;
             }
             let dev_c = (1200.0 * (hz / exp_hz).log2()).abs();
@@ -549,23 +639,29 @@ impl StiffnessEstimator {
             }
         }
 
-        if !self.valid || self.b_ema <= 1e-8 || valid_obs.is_empty() {
-            return 1.0;
-        }
+        let target_factor = if !self.valid || self.b_ema <= 1e-8 || valid_obs.is_empty() {
+            1.0
+        } else {
+            let mut num_b = 0.0_f64;
+            let mut num_raw = 0.0_f64;
+            for item in valid_obs {
+                let f_over_n = item.hz / item.n;
+                let w = item.power.sqrt() * item.n.min(4.0 / item.n);
+                let stretch = (1.0 + self.b_ema * item.n * item.n).sqrt();
+                num_b += w * (f_over_n / stretch);
+                num_raw += w * f_over_n;
+            }
+            if num_raw <= 0.0 {
+                1.0
+            } else {
+                (num_b / num_raw).clamp(0.995, 1.0)
+            }
+        };
 
-        let mut num_b = 0.0_f64;
-        let mut num_raw = 0.0_f64;
-        for item in valid_obs {
-            let f_over_n = item.hz / item.n;
-            let w = item.power.sqrt() * item.n.min(4.0 / item.n);
-            let stretch = (1.0 + self.b_ema * item.n * item.n).sqrt();
-            num_b += w * (f_over_n / stretch);
-            num_raw += w * f_over_n;
-        }
-        if num_raw <= 0.0 {
-            return 1.0;
-        }
-        (num_b / num_raw).clamp(0.995, 1.0)
+        let delta = (STIFFNESS_SF_ALPHA * (target_factor - self.smoothed_factor))
+            .clamp(-STIFFNESS_SF_MAX_STEP, STIFFNESS_SF_MAX_STEP);
+        self.smoothed_factor = (self.smoothed_factor + delta).clamp(0.995, 1.0);
+        self.smoothed_factor
     }
 }
 
@@ -636,6 +732,7 @@ mod tests {
             }
         }
         let mut est = StiffnessEstimator::new();
+        est.set_enabled(true);
         let factor = est.destretch(&psd, df, f0, 9, true, false);
         assert!(est.is_valid(), "expected stiffness fit to succeed");
         assert!(
@@ -643,7 +740,7 @@ mod tests {
             "expected B near {b_true}, got {}",
             est.b_ema()
         );
-        assert!(factor < 1.0 && factor > 0.995, "unexpected destretch factor {factor}");
+        assert!((0.9998..1.0).contains(&factor), "unexpected slew-limited destretch factor {factor}");
     }
 
     #[test]

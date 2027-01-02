@@ -1,13 +1,15 @@
 //! Source ownership when a new pluck starts over ringing strings.
 use super::{harmonics::SpectralPeak as Peak, Note, PluckId};
 
+const MAX_STRINGS: usize = 12;
+
 #[derive(Default)]
 struct Attack {
     id: PluckId,
     previous: usize,
     frames: u8,
-    votes: [f64; 6],
-    masks: [u8; 6],
+    votes: [f64; MAX_STRINGS],
+    masks: [u8; MAX_STRINGS],
     level: f64,
 }
 
@@ -24,9 +26,9 @@ struct Voice {
 
 #[derive(Default)]
 pub(super) struct Sources {
-    envelope: [[f32; 4]; 6],
+    envelope: [[f32; 4]; MAX_STRINGS],
     voice: Option<Voice>,
-    residual: u8,
+    residual: u16,
     level: f64,
     age: u8,
     attack: Option<Attack>,
@@ -95,17 +97,19 @@ impl Sources {
     pub(super) fn follow(
         &mut self,
         peaks: &[Peak],
-        targets: &[f64; 6],
+        targets: &[f64],
         gate: f64,
         (now, locked): (PluckId, Option<(usize, f32)>),
         best: &Note,
     ) -> Option<Note> {
+        let n_strings = targets.len().min(MAX_STRINGS);
+        let targets = &targets[..n_strings];
         let level = peaks.iter().map(|p| p.amp * p.amp).sum::<f64>().sqrt();
         // Apply the same amplitude contrast used for peak retention to
         // the *growth* of each component, not the loudest shared peak.
         let contrast = gate.max(0.03 * level);
-        let mut families = [[Peak::default(); 4]; 6];
-        let mut onset = [(0., 0u8); 6];
+        let mut families = [[Peak::default(); 4]; MAX_STRINGS];
+        let mut onset = [(0., 0u8); MAX_STRINGS];
         let prior = self.envelope;
         for (i, &target) in targets.iter().enumerate() {
             let family = &mut families[i];
@@ -144,13 +148,13 @@ impl Sources {
         // shared partials of a third string is not another stroke.
         // A strong fundamental-only re-attack with no other string sounding
         // also clears residual suppression so solo recovery is never blanked.
-        let strongest = onset.iter().map(|x| x.0).fold(0., f64::max);
-        for (i, family) in families.iter().enumerate() {
+        let strongest = onset[..n_strings].iter().map(|x| x.0).fold(0., f64::max);
+        for (i, family) in families[..n_strings].iter().enumerate() {
             let solo_reattack = self.attack.is_none()
                 && self.is_tail(i)
                 && family[0].amp > gate
                 && family[0].rise > contrast
-                && families.iter().enumerate().all(|(j, other)| {
+                && families[..n_strings].iter().enumerate().all(|(j, other)| {
                     j == i
                         || other.iter().enumerate().all(|(k, p)| {
                             if p.amp < gate {
@@ -191,7 +195,7 @@ impl Sources {
         }
         if let Some(a) = &mut self.attack {
             a.frames += 1;
-            for (i, (growth, mask)) in onset.iter().enumerate() {
+            for (i, (growth, mask)) in onset[..n_strings].iter().enumerate() {
                 a.votes[i] += growth;
                 a.masks[i] |= mask;
             }
@@ -203,7 +207,7 @@ impl Sources {
                 // decaying E2 to newly plucked A2/D3/G3/B3/E4.
                 let harmonic_alias_root = |cand: usize| -> Option<usize> {
                     let low = a.previous;
-                    if low == cand {
+                    if low == cand || low >= n_strings {
                         return None;
                     }
                     let ratio = targets[cand] / targets[low];
@@ -228,8 +232,7 @@ impl Sources {
                         low_h1_rising && (!cand_has_h3 || low_h1.amp >= cand_h1.amp);
                     (direct_alias || low_overtone_theft).then_some(low)
                 };
-                let (top_i, top_score) = a
-                    .votes
+                let (top_i, top_score) = a.votes[..n_strings]
                     .iter()
                     .enumerate()
                     .max_by(|x, y| x.1.total_cmp(y.1))
@@ -317,6 +320,8 @@ impl Sources {
             .map_or(voice.hz, |(_, hz)| f64::from(hz));
         let mut note = Note {
             index,
+            harmonic_fit: 1.0,
+            from_source: true,
             ..Note::default()
         };
         for (j, p) in families[index].iter().enumerate() {
@@ -429,6 +434,8 @@ mod tests {
             index: 0,
             hz: e2_flat,
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 4,
             amplitude: 0.2,
         };
@@ -463,6 +470,8 @@ mod tests {
             index: 1,
             hz: TARGETS[0],
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 1,
             amplitude: 0.15,
         };
@@ -493,6 +502,8 @@ mod tests {
             index: 5,
             hz: TARGETS[5],
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 2,
             amplitude: 0.15,
         };
@@ -520,6 +531,8 @@ mod tests {
             index: 0,
             hz: e2,
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 3,
             amplitude: 0.14,
         };
@@ -562,6 +575,8 @@ mod tests {
             index: 0,
             hz: e2,
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 3,
             amplitude: 0.09,
         };
@@ -569,6 +584,8 @@ mod tests {
             index: 4,
             hz: b3,
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 2,
             amplitude: 0.07,
         };
@@ -619,6 +636,8 @@ mod tests {
             index: 1,
             hz: TARGETS[1],
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 3,
             amplitude: 0.08,
         };
@@ -660,6 +679,8 @@ mod tests {
             index: 4,
             hz: TARGETS[4],
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 2,
             amplitude: 0.06,
         };
@@ -698,6 +719,8 @@ mod tests {
             index: 0,
             hz: TARGETS[0] * 2.0_f64.powf(-1.85 / 1200.0),
             score: 1.0,
+            harmonic_fit: 1.0,
+            from_source: false,
             count: 3,
             amplitude: 0.16,
         };

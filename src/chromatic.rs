@@ -1,6 +1,10 @@
 //! Allocation-free chromatic pitch tracker reusing `Tracker`'s gate and
 //! continuity state machine without `Sources` or `Survey`.
-use crate::{pitch::spectrum_in_range, Decision, Measurement, PluckPhase, Tracker, BINS};
+use crate::{
+    pitch::{spectrum_in_range_pv, Spectrum},
+    AnalyzedFrame, Decision, Measurement, PluckPhase, Tracker, BINS, MIN_ACQ_CONFIDENCE,
+    MIN_ACQ_HARMONIC_FIT, MPM_MIN_CLARITY,
+};
 
 // Symmetric interpolation margins for the documented 23.5..=1600.0 Hz range so
 // boundary Hann-FFT peaks stay locked without dropouts or octave-halving.
@@ -76,16 +80,9 @@ impl Chromatic {
         hop: ChromaticHop<'_>,
         is_bleed: impl FnOnce(f64) -> bool,
     ) -> Decision {
-        let a4_hz = if hop.a4_hz.is_finite() {
-            hop.a4_hz.clamp(A4_MIN_HZ, A4_MAX_HZ)
-        } else {
-            440.0
-        };
-        self.tracker.noise_floor_rms = self.noise_floor_rms;
-        self.tracker.begin(None);
-        let sustaining = self.tracker.active.is_some();
-        let spec = spectrum_in_range(
+        let spec = spectrum_in_range_pv(
             hop.power,
+            None,
             hop.bin_hz,
             hop.noise_gate_rms,
             MIN_HZ,
@@ -93,9 +90,93 @@ impl Chromatic {
             MAX_ORDER,
             hop.ignore_chime,
         );
+        self.finish_process(
+            spec,
+            hop.rms,
+            hop.a4_hz,
+            hop.tolerance_cents,
+            hop.noise_gate_rms,
+            is_bleed,
+        )
+    }
+
+    /// Processes a `PcmFrontend` [`AnalyzedFrame`] using Phase-Vocoder `inst_hz`,
+    /// direct MPM/NSDF estimates below `100 Hz` (`clarity >= 0.88`), and optional
+    /// Bass FFT fallback.
+    pub fn process_analyzed(
+        &mut self,
+        frame: &AnalyzedFrame,
+        a4_hz: f64,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        ignore_chime: bool,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        let mut spec = spectrum_in_range_pv(
+            &frame.power,
+            Some(&frame.inst_hz),
+            frame.bin_hz,
+            noise_gate_rms,
+            MIN_HZ,
+            MAX_HZ,
+            MAX_ORDER,
+            ignore_chime,
+        );
+        if frame.use_bass_band
+            && spec.as_ref().is_none_or(|s| s.primary < 100.0)
+            && frame.bass_bin_hz > 0.0
+        {
+            if let Some(bass_spec) = spectrum_in_range_pv(
+                &frame.bass_power,
+                None,
+                frame.bass_bin_hz,
+                noise_gate_rms,
+                MIN_HZ,
+                160.0,
+                MAX_ORDER,
+                ignore_chime,
+            ) {
+                spec = Some(bass_spec);
+            }
+        }
+        // Direct time-domain MPM/NSDF below 100 Hz when clarity >= 0.88.
+        let mpm_direct = frame
+            .mpm_hz
+            .filter(|&hz| frame.mpm_clarity >= MPM_MIN_CLARITY && (24.0..100.0).contains(&hz));
+        if let Some(mpm_hz) = mpm_direct {
+            let harmonics = spec.as_ref().map_or(1, |s| s.harmonics);
+            let score = spec.as_ref().map_or(frame.rms * std::f64::consts::SQRT_2, |s| s.score);
+            return self.finish_direct(
+                mpm_hz,
+                frame.mpm_clarity as f32,
+                1.0,
+                harmonics,
+                score as f32,
+                frame.rms,
+                a4_hz,
+                tolerance_cents,
+                noise_gate_rms,
+                is_bleed,
+            );
+        }
+        self.finish_process(spec, frame.rms, a4_hz, tolerance_cents, noise_gate_rms, is_bleed)
+    }
+
+    fn finish_process(
+        &mut self,
+        spec: Option<Spectrum>,
+        rms: f64,
+        a4_hz: f64,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        self.tracker.noise_floor_rms = self.noise_floor_rms;
+        self.tracker.begin(None);
+        let sustaining = self.tracker.active.is_some();
         let obs = match self
             .tracker
-            .gate_rms(hop.rms, hop.noise_gate_rms, spec, sustaining)
+            .gate_rms(rms, noise_gate_rms, spec, sustaining)
         {
             Ok(obs) => obs,
             Err(rejected) => {
@@ -106,23 +187,113 @@ impl Chromatic {
                 return rejected;
             }
         };
-        let raw_hz = obs.primary;
+        let conf = (obs.amplitude / (rms * std::f64::consts::SQRT_2)).min(1.0) as f32;
+        let fit = obs.harmonic_fit as f32;
+        self.finish_common(
+            obs.primary,
+            conf,
+            fit,
+            obs.harmonics,
+            obs.score as f32,
+            rms,
+            a4_hz,
+            tolerance_cents,
+            is_bleed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_direct(
+        &mut self,
+        raw_hz: f64,
+        conf: f32,
+        fit: f32,
+        harmonics: u8,
+        score: f32,
+        rms: f64,
+        a4_hz: f64,
+        tolerance_cents: f64,
+        noise_gate_rms: f32,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        self.tracker.noise_floor_rms = self.noise_floor_rms;
+        self.tracker.begin(None);
+        let sustaining = self.tracker.active.is_some();
+        if let Err(rejected) = self
+            .tracker
+            .gate_rms(rms, noise_gate_rms, Some(raw_hz), sustaining)
+        {
+            self.noise_floor_rms = self.tracker.noise_floor_rms;
+            self.pitch = None;
+            self.midi = None;
+            self.measurement = None;
+            return rejected;
+        }
+        self.finish_common(
+            raw_hz,
+            conf,
+            fit,
+            harmonics,
+            score,
+            rms,
+            a4_hz,
+            tolerance_cents,
+            is_bleed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_common(
+        &mut self,
+        raw_hz: f64,
+        confidence: f32,
+        harmonic_fit: f32,
+        harmonics: u8,
+        score: f32,
+        _rms: f64,
+        a4_hz: f64,
+        tolerance_cents: f64,
+        is_bleed: impl FnOnce(f64) -> bool,
+    ) -> Decision {
+        let a4_hz = if a4_hz.is_finite() {
+            a4_hz.clamp(A4_MIN_HZ, A4_MAX_HZ)
+        } else {
+            440.0
+        };
         if is_bleed(raw_hz) {
             self.release();
             self.noise_floor_rms = self.tracker.noise_floor_rms;
             return Decision::Muted;
         }
+        let raw_slot = Self::hz_to_midi(raw_hz, a4_hz).clamp(0, 127) as usize;
+        let prev_locked = self.tracker.locked_pair();
+        let is_fresh_acq = prev_locked.is_none_or(|(s, prev_hz)| {
+            s != raw_slot || (raw_hz / f64::from(prev_hz) - 1.0).abs() >= 0.012
+        });
+        if is_fresh_acq
+            && (harmonic_fit < MIN_ACQ_HARMONIC_FIT || confidence < MIN_ACQ_CONFIDENCE)
+        {
+            self.noise_floor_rms = self.tracker.noise_floor_rms;
+            return if self.tracker.active.is_none() {
+                self.pitch = None;
+                self.midi = None;
+                self.measurement = None;
+                Decision::Noise
+            } else {
+                Decision::Identifying
+            };
+        }
         let measurement = Measurement {
             hz: raw_hz,
-            confidence: (obs.amplitude / (hop.rms * std::f64::consts::SQRT_2)).min(1.0) as f32,
-            harmonics: obs.harmonics,
-            score: obs.score as f32,
+            confidence,
+            harmonic_fit,
+            harmonics,
+            score,
         };
         self.tracker.measurement = Some(measurement);
         self.measurement = Some(measurement);
         self.noise_floor_rms = self.tracker.noise_floor_rms;
 
-        let raw_slot = Self::hz_to_midi(raw_hz, a4_hz).clamp(0, 127) as usize;
         let outcome = self
             .tracker
             .advance(Some(raw_slot), raw_hz, raw_hz, false, false, false);
@@ -139,7 +310,7 @@ impl Chromatic {
         let midi = Self::hz_to_midi(hz, a4_hz);
         let target_hz = a4_hz * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
         let cents = 1200.0 * (hz / target_hz).log2();
-        let direction = if cents.abs() <= hop.tolerance_cents {
+        let direction = if cents.abs() <= tolerance_cents {
             3
         } else if cents < 0.0 {
             1
